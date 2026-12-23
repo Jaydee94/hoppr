@@ -92,6 +92,8 @@ defaults:
       - "{user}@{host}"
 ```
 
+A template without `args` behaves like the shorthand: `command: { program: mosh }` runs `mosh <host>`.
+
 Per-host overrides have the same shape (under `hosts[].command`).
 
 ### Raw shell commands
@@ -141,7 +143,8 @@ For `mosh`, `autossh`, `telnet`, and any other shorthand program, hoppr never wr
 ## Editing
 
 - **Hand-edit** the YAML in any editor. `hoppr config edit` opens `$EDITOR`.
-- **In-TUI** via the settings menu (`e` from the main screen). Categories, hosts and global defaults all editable; save with `s`. The host form exposes both the `Program` and `Args` fields, so structured `Template` commands can be authored without dropping to YAML.
+- **Symlinks** are followed: when `config.yaml` links into a dotfiles repo, hoppr writes the linked file.
+- **In-TUI** via the settings menu (`e` from the main screen). Categories, hosts and global defaults all editable; save with `Ctrl+S`. The host form exposes both the `Program` and `Args` fields, so structured `Template` commands can be authored without dropping to YAML. The `Args` input splits on spaces: when an existing argument contains a space, edit the args in the YAML file. Fields you do not touch are kept exactly as they are.
 - **Central repo** via `hoppr sync push` — only `categories` are pushed to the shared inventory; `defaults` and the `sync` stanza stay on the local machine. See [`docs/sync.md`](sync.md).
 
 `yaml_serde` (the YAML library hoppr uses) does not preserve comments — keep narrative documentation in a separate `README.md` inside your config repo if you want it.

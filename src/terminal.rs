@@ -77,7 +77,7 @@ impl TerminalLauncher {
                 }
             }
             Backend::MacOSTerminal => {
-                let cmd_str = shell_join(argv);
+                let cmd_str = applescript_escape(&shell_join(argv));
                 Command::new("osascript")
                     .arg("-e")
                     .arg(format!(
@@ -86,7 +86,7 @@ impl TerminalLauncher {
                     .spawn()?;
             }
             Backend::ITerm2 => {
-                let cmd_str = shell_join(argv);
+                let cmd_str = applescript_escape(&shell_join(argv));
                 Command::new("osascript")
                     .arg("-e")
                     .arg(format!(
@@ -153,12 +153,23 @@ fn detect_backend() -> Option<Backend> {
     None
 }
 
-/// Join argv into a shell-safe string for embedding in AppleScript quotes.
+/// Join argv into one command line that a shell splits back into `argv`.
 fn shell_join(argv: &[String]) -> String {
     argv.iter()
-        .map(|a| a.replace('\\', "\\\\").replace('"', "\\\""))
+        .map(|arg| {
+            let safe = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
+            if !arg.is_empty() && arg.chars().all(safe) {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', r"'\''"))
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn applescript_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(test)]
@@ -181,13 +192,28 @@ mod tests {
     }
 
     #[test]
-    fn shell_join_escapes_special_chars() {
-        let argv = vec!["ssh".to_owned(), "user@10.0.0.1".to_owned()];
-        let joined = shell_join(&argv);
-        assert_eq!(joined, "ssh user@10.0.0.1");
+    fn shell_join_leaves_plain_arguments_unquoted() {
+        let argv = ["ssh", "-p", "22", "user@10.0.0.1"].map(String::from);
+        assert_eq!(shell_join(&argv), "ssh -p 22 user@10.0.0.1");
+    }
 
-        let argv2 = vec!["sh".to_owned(), "-c".to_owned(), "echo \"hi\"".to_owned()];
-        let joined2 = shell_join(&argv2);
-        assert!(joined2.contains("\\\""));
+    #[cfg(unix)]
+    #[test]
+    fn shell_join_survives_a_round_trip_through_the_shell() {
+        let argv = ["printf", "[%s]", "ssh -J b db", "it's", "$HOME;x", ""].map(String::from);
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(shell_join(&argv))
+            .output()
+            .expect("sh runs");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "[ssh -J b db][it's][$HOME;x][]"
+        );
+    }
+
+    #[test]
+    fn applescript_escape_protects_quotes_and_backslashes() {
+        assert_eq!(applescript_escape(r#"a\"b"#), r#"a\\\"b"#);
     }
 }

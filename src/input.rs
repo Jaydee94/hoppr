@@ -240,7 +240,7 @@ fn handle_categories(
     modifiers: KeyModifiers,
 ) -> Action {
     if editor.filter_focus && !is_save_chord(code, modifiers) {
-        handle_category_filter_input(editor, config, code, modifiers);
+        handle_filter_input(editor, config, code, modifiers);
         return Action::None;
     }
     let code = match list_key(code, modifiers) {
@@ -279,6 +279,7 @@ fn handle_categories(
         KeyCode::Char('d') if !config.categories.is_empty() => {
             if let Some(cat) = config.categories.get(editor.categories_index) {
                 editor.request_delete(PendingDelete::Category {
+                    index: editor.categories_index,
                     name: cat.name.clone(),
                 });
             }
@@ -295,7 +296,7 @@ fn handle_hosts(
     modifiers: KeyModifiers,
 ) -> Action {
     if editor.filter_focus && !is_save_chord(code, modifiers) {
-        handle_host_filter_input(editor, config, code, modifiers);
+        handle_filter_input(editor, config, code, modifiers);
         return Action::None;
     }
     let code = match list_key(code, modifiers) {
@@ -360,8 +361,9 @@ fn handle_hosts(
                 && let Some(host) = cat.hosts.get(editor.hosts_index)
             {
                 editor.request_delete(PendingDelete::Host {
-                    category_name: cat.name.clone(),
-                    host_name: host.name.clone(),
+                    category_index: editor.categories_index,
+                    host_index: editor.hosts_index,
+                    name: host.name.clone(),
                 });
             }
         }
@@ -703,71 +705,45 @@ fn step_visible<T>(visible: &[(usize, T)], current: usize, step: Step) -> Option
     Some(visible[next].0)
 }
 
-fn handle_category_filter_input(
+/// Filter input of the Categories and Hosts views. Confirming or narrowing
+/// the query keeps the highlight on something visible.
+fn handle_filter_input(
     editor: &mut EditorState,
     config: &Config,
     code: KeyCode,
     modifiers: KeyModifiers,
 ) {
+    let in_hosts = editor.view == EditorView::Hosts;
+    let filter = if in_hosts {
+        &mut editor.host_filter
+    } else {
+        &mut editor.category_filter
+    };
     match code {
         KeyCode::Esc => {
             editor.filter_focus = false;
+            return;
         }
-        KeyCode::Enter => {
-            editor.filter_focus = false;
-            if let Some((first_index, _)) = editor.visible_categories(config).first() {
-                editor.categories_index = *first_index;
-            }
-        }
+        KeyCode::Enter => editor.filter_focus = false,
         KeyCode::Backspace => {
-            if let Some(buf) = editor.category_filter.as_mut() {
-                buf.pop();
+            if let Some(query) = filter.as_mut() {
+                query.pop();
             }
+            return;
         }
         _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                editor
-                    .category_filter
-                    .get_or_insert_with(String::new)
-                    .push(ch);
-                // Keep the highlight on something visible while the query narrows.
-                if let Some((first_index, _)) = editor.visible_categories(config).first() {
-                    editor.categories_index = *first_index;
-                }
-            }
+            let Some(ch) = typed_char(code, modifiers) else {
+                return;
+            };
+            filter.get_or_insert_default().push(ch);
         }
     }
-}
-
-fn handle_host_filter_input(
-    editor: &mut EditorState,
-    config: &Config,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-) {
-    match code {
-        KeyCode::Esc => {
-            editor.filter_focus = false;
+    if in_hosts {
+        if let Some((first, _)) = editor.visible_hosts(config).first() {
+            editor.hosts_index = *first;
         }
-        KeyCode::Enter => {
-            editor.filter_focus = false;
-            if let Some((first_index, _)) = editor.visible_hosts(config).first() {
-                editor.hosts_index = *first_index;
-            }
-        }
-        KeyCode::Backspace => {
-            if let Some(buf) = editor.host_filter.as_mut() {
-                buf.pop();
-            }
-        }
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                editor.host_filter.get_or_insert_with(String::new).push(ch);
-                if let Some((first_index, _)) = editor.visible_hosts(config).first() {
-                    editor.hosts_index = *first_index;
-                }
-            }
-        }
+    } else if let Some((first, _)) = editor.visible_categories(config).first() {
+        editor.categories_index = *first;
     }
 }
 

@@ -4,7 +4,10 @@
 //! the file in a central git repository (see [`crate::sync`]). The same struct is
 //! also used by the in-app settings editor.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use directories::ProjectDirs;
@@ -80,10 +83,12 @@ impl ConnectCommand {
         }
     }
 
+    /// The template's args. A template without any behaves like the
+    /// shorthand, because running the bare program would drop the host.
     pub fn args(&self) -> Option<&[String]> {
         match self {
-            Self::Program(_) => None,
-            Self::Template { args, .. } => Some(args),
+            Self::Template { args, .. } if !args.is_empty() => Some(args),
+            _ => None,
         }
     }
 }
@@ -140,9 +145,11 @@ impl Config {
     }
 
     /// Written owner-only: the file can hold a `sync.repo` URL with an
-    /// embedded token.
+    /// embedded token. A symlinked config (dotfiles repo) is written through
+    /// the link instead of being replaced by a regular file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        storage::save_yaml(path, self, "config", Access::OwnerOnly)
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        storage::save_yaml(&target, self, "config", Access::OwnerOnly)
     }
 
     pub fn sync_enabled(&self) -> bool {
@@ -205,8 +212,6 @@ pub fn default_sync_local() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -268,6 +273,25 @@ categories: []
         let cfg = Config::load_from_path(&path).expect("parse yaml");
         assert_eq!(cfg.defaults.command.program(), "mosh");
         assert_eq!(cfg.defaults.command.args().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlink() {
+        let tmp = TempDir::new().expect("tempdir");
+        let real = tmp.path().join("dotfiles.yaml");
+        let link = tmp.path().join("config.yaml");
+        fs::write(&real, "").expect("write");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let mut cfg = Config::default();
+        cfg.defaults.port = 2200;
+        cfg.save(&link).expect("save");
+        assert!(link.is_symlink());
+        assert_eq!(
+            Config::load_from_path(&real).expect("load").defaults.port,
+            2200
+        );
     }
 
     #[test]
