@@ -127,7 +127,9 @@ The sync chip in the footer encodes its state with a glyph **and** a colour, so 
 
 ## Safety
 
-- A pull moves the clone to the remote tip and re-applies unpushed host edits. During the switch the previous file is kept as `<path>.unpushed` in the clone. If the clone holds commits or edits of *other* files that are in the way, the pull stops and changes nothing.
+- A pull moves the clone to the remote tip and re-applies unpushed host edits. During the switch the previous file is kept as `<path>.unpushed` in the clone. If hoppr is interrupted there, later pulls refuse to run until you have copied what you need from that file and deleted it.
+- hoppr only ever publishes the tracked file. If the clone holds local commits that touch *other* files, pull and push stop until you push or drop them with git; other *staged* files stop a push. Uncommitted edits of other files only stop a pull that would overwrite them.
+- If the tracked file was deleted from the clone, hoppr reports it instead of seeding the repo from your local `config.yaml`.
 - A push that fails (offline, rejected, raced) leaves your edit as an unpushed change. Run it again.
 - The clone has to match `sync.repo` and `sync.branch`. After changing either, hoppr refuses to read from or push to the old clone until you remove it or set a different `sync.local`.
 - An unreachable server is given up on after 5 s without a connection or 10 s without a response; hoppr then continues with the last known inventory.

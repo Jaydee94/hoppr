@@ -132,6 +132,23 @@ pub struct Host {
     pub command: Option<ConnectCommand>,
 }
 
+/// The file `path` points to, following symlinks. Unlike `canonicalize` this
+/// also works while the last link's target does not exist yet.
+fn link_target(path: &Path) -> Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(next) = fs::read_link(&target) else {
+            return Ok(target);
+        };
+        target = match target.parent() {
+            Some(parent) => parent.join(next),
+            None => next,
+        };
+    }
+    bail!("too many levels of symlinks: {}", path.display())
+}
+
 impl Config {
     pub fn load_or_default(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -148,8 +165,7 @@ impl Config {
     /// embedded token. A symlinked config (dotfiles repo) is written through
     /// the link instead of being replaced by a regular file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        storage::save_yaml(&target, self, "config", Access::OwnerOnly)
+        storage::save_yaml(&link_target(path)?, self, "config", Access::OwnerOnly)
     }
 
     /// Replace the in-memory host inventory (categories + hosts) with the one
@@ -368,6 +384,28 @@ categories: []
             Config::load_from_path(&real).expect("load").defaults.port,
             2200
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_the_target_of_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let link = tmp.path().join("config.yaml");
+        symlink("dotfiles/link.yaml", &link).expect("symlink");
+        fs::create_dir(tmp.path().join("dotfiles")).expect("mkdir");
+        symlink("real.yaml", tmp.path().join("dotfiles/link.yaml")).expect("symlink");
+
+        Config::default().save(&link).expect("save");
+        assert!(link.is_symlink());
+        assert!(tmp.path().join("dotfiles/link.yaml").is_symlink());
+        assert!(tmp.path().join("dotfiles/real.yaml").is_file());
+
+        let cycle = tmp.path().join("cycle.yaml");
+        symlink("cycle.yaml", &cycle).expect("symlink");
+        Config::default().save(&cycle).expect_err("no target");
+        assert!(cycle.is_symlink());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use git2::{Commit, Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
+use git2::{Commit, Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature, Tree};
 
 use crate::config::{Inventory, SyncConfig, default_sync_local};
 
@@ -280,7 +280,7 @@ pub fn test_connection(repo_url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Clone the configured repo if missing, otherwise fast-forward pull.
+/// Clone the configured repo if missing, otherwise pull.
 pub fn ensure_repo(ctx: &SyncContext) -> Result<SyncStatus> {
     let needs_clone = match local_clone_state(&ctx.local_clone) {
         LocalCloneState::Absent => true,
@@ -431,6 +431,18 @@ fn open_clone(ctx: &SyncContext) -> Result<Repository> {
 pub fn load_inventory(ctx: &SyncContext) -> Result<Option<Inventory>> {
     let tracked = ctx.tracked_path();
     if !tracked.exists() {
+        // Taking a deleted file for one the repo never had would let the
+        // categories in the config file replace the shared ones.
+        let repo = Repository::open(&ctx.local_clone)?;
+        let head = repo.head().and_then(|head| head.peel_to_tree());
+        if head.is_ok_and(|tree| tree.get_path(Path::new(&ctx.file_in_repo)).is_ok()) {
+            return Err(anyhow!(
+                "{} was deleted. Run `git checkout -- {}` in {} to restore it.",
+                tracked.display(),
+                ctx.file_in_repo,
+                ctx.local_clone.display()
+            ));
+        }
         return Ok(None);
     }
     Inventory::load_from_path(&tracked).map(Some)
@@ -451,6 +463,15 @@ pub fn probe_dirty(sync: Option<&SyncConfig>) -> Option<bool> {
 /// were not pushed yet as uncommitted changes on top of it.
 fn pull(ctx: &SyncContext) -> Result<SyncStatus> {
     let repo = open_clone(ctx)?;
+    let recovery = recovery_path(ctx);
+    if recovery.exists() {
+        return Err(anyhow!(
+            "an interrupted pull left your unpushed edits in {}. Copy what you need into {}, \
+             then delete it.",
+            recovery.display(),
+            ctx.tracked_path().display()
+        ));
+    }
     {
         let mut remote = repo
             .find_remote("origin")
@@ -473,17 +494,20 @@ fn pull(ctx: &SyncContext) -> Result<SyncStatus> {
     let base_id = repo
         .merge_base(head.id(), theirs.id())
         .with_context(|| format!("no common history with {}", ctx.safe_url()))?;
+    // Also when there is nothing to pull: a push publishes the whole branch.
+    if !only_inventory_commits(&repo, base_id, head.id(), &ctx.file_in_repo)? {
+        return Err(anyhow!(
+            "branch {} has local commits that change more than {}, push or drop them with git \
+             in {}",
+            ctx.branch,
+            ctx.file_in_repo,
+            ctx.local_clone.display()
+        ));
+    }
     if base_id == theirs.id() {
         return Ok(SyncStatus::UpToDate);
     }
     let base = repo.find_commit(base_id)?;
-    if !only_tracked_file_differs(&repo, &base, &head, &ctx.file_in_repo)? {
-        return Err(anyhow!(
-            "branch {} has local commits that are not in the repo, resolve manually in {}",
-            ctx.branch,
-            ctx.local_clone.display()
-        ));
-    }
 
     let merged = merge_unpushed_edits(&repo, ctx, &base, &theirs).with_context(|| {
         format!(
@@ -495,14 +519,41 @@ fn pull(ctx: &SyncContext) -> Result<SyncStatus> {
     Ok(SyncStatus::PulledWithChanges)
 }
 
-/// Whether the commits from `base` to `head` are ones hoppr made itself.
-fn only_tracked_file_differs(
+/// Whether every commit after `base` up to `head` could be hoppr's own.
+/// Checked one by one, since a change that was reverted later is still in
+/// the history a push publishes.
+fn only_inventory_commits(
     repo: &Repository,
-    base: &Commit<'_>,
-    head: &Commit<'_>,
+    base: git2::Oid,
+    head: git2::Oid,
     tracked: &str,
 ) -> Result<bool> {
-    let diff = repo.diff_tree_to_tree(Some(&base.tree()?), Some(&head.tree()?), None)?;
+    let mut walk = repo.revwalk()?;
+    walk.push(head)?;
+    walk.hide(base)?;
+    for id in walk {
+        let commit = repo.find_commit(id?)?;
+        if commit.parent_count() != 1
+            || !only_tracked_file_differs(
+                repo,
+                &commit.parent(0)?.tree()?,
+                &commit.tree()?,
+                tracked,
+            )?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn only_tracked_file_differs(
+    repo: &Repository,
+    old: &Tree<'_>,
+    new: &Tree<'_>,
+    tracked: &str,
+) -> Result<bool> {
+    let diff = repo.diff_tree_to_tree(Some(old), Some(new), None)?;
     Ok(diff
         .deltas()
         .all(|delta| delta.new_file().path() == Some(Path::new(tracked))))
@@ -535,6 +586,13 @@ fn merge_unpushed_edits(
     Inventory::merge(&base, &ours, &committed(theirs)?).map(Some)
 }
 
+/// Where [`move_to`] keeps the tracked file while it works.
+fn recovery_path(ctx: &SyncContext) -> PathBuf {
+    let mut path = ctx.tracked_path();
+    path.as_mut_os_string().push(".unpushed");
+    path
+}
+
 /// Check out `target` and write `merged` over its tracked file. The previous
 /// file is moved aside first and only removed once everything is in place,
 /// so an unpushed edit is never without a copy on disk.
@@ -545,8 +603,7 @@ fn move_to(
     merged: Option<&Inventory>,
 ) -> Result<()> {
     let tracked = ctx.tracked_path();
-    let mut aside = tracked.clone();
-    aside.as_mut_os_string().push(".unpushed");
+    let aside = recovery_path(ctx);
     let had_file = tracked.exists();
     if had_file {
         fs::rename(&tracked, &aside)
@@ -589,7 +646,7 @@ pub fn push_inventory(ctx: &SyncContext, local: &Inventory, message: &str) -> Re
         ..ctx.clone()
     };
     ensure_repo(&ctx)?;
-    if !ctx.tracked_path().exists() {
+    if load_inventory(&ctx)?.is_none() {
         local.save_to_path(ctx.tracked_path())?;
     }
     commit_and_push(&ctx, message)
@@ -615,8 +672,6 @@ fn commit_and_push(ctx: &SyncContext, message: &str) -> Result<()> {
     let tracked = Path::new(&ctx.file_in_repo);
     let mut index = repo.index()?;
     index.add_path(tracked)?;
-    index.write()?;
-
     let tree_oid = index.write_tree()?;
     let tree = repo.find_tree(tree_oid)?;
 
@@ -624,6 +679,16 @@ fn commit_and_push(ctx: &SyncContext, message: &str) -> Result<()> {
         Ok(head) => Some(head.peel_to_commit()?),
         Err(_) => None,
     };
+    if let Some(parent) = &parent_commit
+        && !only_tracked_file_differs(&repo, &parent.tree()?, &tree, &ctx.file_in_repo)?
+    {
+        return Err(anyhow!(
+            "other files than {} are staged in {}, commit or unstage them with git first",
+            ctx.file_in_repo,
+            ctx.local_clone.display()
+        ));
+    }
+    index.write()?;
 
     let needs_commit = match &parent_commit {
         Some(parent) => parent.tree()?.id() != tree.id(),
@@ -1244,6 +1309,94 @@ mod tests {
             team.published("remote.git"),
             hosts(&["a", "b", "ann", "bob"])
         );
+    }
+
+    fn commit_file(ctx: &SyncContext, file: &str, content: &str) {
+        fs::write(ctx.local_clone.join(file), content).expect("write");
+        let repo = Repository::open(&ctx.local_clone).expect("open");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new(file)).expect("add");
+        index.write().expect("write");
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree"))
+            .expect("tree");
+        let sig = Signature::now("t", "t@example.com").expect("signature");
+        let parent = repo.head().expect("head").peel_to_commit().expect("commit");
+        repo.commit(Some("HEAD"), &sig, &sig, "manual", &tree, &[&parent])
+            .expect("commit");
+    }
+
+    fn published_commits(team: &Team) -> usize {
+        let repo = Repository::open(team.dir.path().join("remote.git")).expect("open");
+        let mut walk = repo.revwalk().expect("walk");
+        walk.push_ref("refs/heads/main").expect("main");
+        walk.count()
+    }
+
+    #[test]
+    fn a_push_does_not_publish_commits_to_other_files() {
+        let team = Team::new();
+        let ctx = team.user("ann");
+        ensure_repo(&ctx).expect("clone");
+        commit_file(&ctx, "README.md", "secret");
+        push_inventory(&ctx, &Inventory::default(), "push").expect_err("README commit");
+
+        // Taken back, the secret is gone from the files but not the history.
+        commit_file(&ctx, "README.md", "hello");
+        push_inventory(&ctx, &Inventory::default(), "push").expect_err("README commits");
+        assert_eq!(published_commits(&team), 1);
+    }
+
+    #[test]
+    fn a_push_does_not_publish_other_staged_files() {
+        let team = Team::new();
+        let ctx = team.user("ann");
+        ensure_repo(&ctx).expect("clone");
+        edit(&ctx, &["a"]);
+        fs::write(ctx.local_clone.join("notes.txt"), "secret").expect("write");
+        let repo = Repository::open(&ctx.local_clone).expect("open");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new("notes.txt")).expect("add");
+        index.write().expect("write");
+
+        push_inventory(&ctx, &Inventory::default(), "push").expect_err("staged file");
+        assert_eq!(published_commits(&team), 1);
+        assert_eq!(read(&ctx), hosts(&["a"]));
+    }
+
+    #[test]
+    fn a_deleted_inventory_is_not_replaced_by_the_local_one() {
+        let team = Team::new();
+        let ctx = team.user("ann");
+        ensure_repo(&ctx).expect("clone");
+        fs::remove_file(ctx.tracked_path()).expect("remove");
+        load_inventory(&ctx).expect_err("missing, not absent from the repo");
+        push_inventory(&ctx, &hosts(&["mine"]), "push").expect_err("missing");
+        assert_eq!(team.published("remote.git"), hosts(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_pull_does_not_overwrite_a_recovery_file() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        edit(&ann, &["a", "b", "ann"]);
+        push_inventory(&ann, &Inventory::default(), "push").expect("push");
+
+        let recovery = bob.local_clone.join("config.yaml.unpushed");
+        fs::write(&recovery, "precious").expect("write");
+        let err = ensure_repo(&bob).expect_err("recovery file");
+        assert!(
+            format!("{err:#}").contains("config.yaml.unpushed"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(&recovery).expect("read"), "precious");
+        assert_eq!(read(&bob), hosts(&["a", "b"]));
+
+        fs::remove_file(&recovery).expect("remove");
+        ensure_repo(&bob).expect("pull");
+        assert!(!recovery.exists());
     }
 
     #[test]

@@ -789,7 +789,7 @@ fn flash(app: &mut App, msg: impl Into<String>) {
     }
 }
 
-/// Run a sync (clone or fast-forward pull) using the persisted config.
+/// Run a sync (clone or pull) using the persisted config.
 ///
 /// Requires the form to have been applied first, so the new settings are
 /// visible to [`SyncContext::from`]. Blocks the UI thread.
