@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use ratatui::widgets::ListState;
 
 use crate::{
@@ -138,8 +139,21 @@ pub struct CategoryDisplay<'a> {
     pub is_virtual: bool,
 }
 
+/// The state "discard" goes back to: what was last loaded or saved.
+pub struct Snapshot {
+    pub config: Config,
+    pub inventory_source: Option<PathBuf>,
+}
+
 pub struct App {
     pub config: Config,
+    /// The tracked file in the sync clone that the categories in `config`
+    /// were read from. `None` while they come from the config file. Edits
+    /// may only be written to the clone when this names it: a list with
+    /// another origin would replace the team's.
+    pub inventory_source: Option<PathBuf>,
+    /// Set while the settings editor is open.
+    pub snapshot: Option<Snapshot>,
     pub config_path: PathBuf,
     pub focus: Focus,
     pub mode: Mode,
@@ -192,6 +206,8 @@ impl App {
 
         let mut app = Self {
             config,
+            inventory_source: None,
+            snapshot: None,
             config_path,
             focus: Focus::Hosts,
             mode: Mode::Browse,
@@ -380,6 +396,52 @@ impl App {
             .and_then(|idx| hosts.get(idx).map(|fh| (fh.host, fh.category_name)))
     }
 
+    /// Change favorites or history on top of what other hoppr windows have
+    /// saved meanwhile, and report a failed save in the status bar.
+    ///
+    /// Either change can add, remove or reorder virtual rows, so the
+    /// selection follows the selected category and host, not their position.
+    pub fn update_stores(
+        &mut self,
+        change: impl FnOnce(&mut FavoritesStore, &mut HistoryStore) -> Result<()>,
+    ) -> bool {
+        let virtual_before = self.current_virtual_category();
+        let real_before = self
+            .categories_state
+            .selected()
+            .and_then(|idx| idx.checked_sub(self.virtual_category_count()));
+        let host_before = self
+            .selected_host_with_category()
+            .map(|(host, _)| std::ptr::from_ref(host));
+
+        let _ = self.favorites.reload();
+        let _ = self.history.reload();
+        adopt_legacy_favorites(&mut self.favorites, &self.config);
+        let result = change(&mut self.favorites, &mut self.history);
+
+        let virtual_count = self.virtual_category_count();
+        let category = match virtual_before {
+            Some(kind) => (0..virtual_count).find(|&i| self.virtual_category_at(i) == Some(kind)),
+            None => real_before.map(|idx| idx + virtual_count),
+        };
+        if let Some(category) = category {
+            self.categories_state.select(Some(category));
+        }
+        let host = self
+            .filtered_hosts()
+            .iter()
+            .position(|fh| Some(std::ptr::from_ref(fh.host)) == host_before);
+        if let Some(host) = host {
+            self.hosts_state.select(Some(host));
+        }
+        self.ensure_valid_selection();
+
+        if let Err(err) = &result {
+            self.set_status_error(format!("{err:#}"));
+        }
+        result.is_ok()
+    }
+
     // ── selection management ────────────────────────────────────────────────
 
     pub fn ensure_valid_selection(&mut self) {
@@ -531,18 +593,53 @@ impl App {
     /// Replace the categories with a pulled inventory. Legacy favorite keys
     /// are matched again, since the pull may have brought the host one of
     /// them was waiting for.
-    pub fn apply_inventory(&mut self, inventory: Inventory) {
+    ///
+    /// `source` is the file it was read from. An open editor discards back
+    /// to the pulled list if it already showed that file before.
+    pub fn apply_inventory(&mut self, inventory: Inventory, source: PathBuf) {
         self.config.apply_inventory(inventory);
+        self.inventory_source = Some(source);
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot.inventory_source == self.inventory_source
+        {
+            snapshot
+                .config
+                .categories
+                .clone_from(&self.config.categories);
+        }
         adopt_legacy_favorites(&mut self.favorites, &self.config);
     }
 
     pub fn enter_edit_mode(&mut self) {
         self.editor = Some(EditorState::from_config(&self.config));
         self.mode = Mode::Edit;
+        self.take_snapshot();
+    }
+
+    pub fn take_snapshot(&mut self) {
+        self.snapshot = Some(Snapshot {
+            config: self.config.clone(),
+            inventory_source: self.inventory_source.clone(),
+        });
+    }
+
+    /// Drop every change made since the editor was opened or last saved.
+    pub fn restore_snapshot(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.config = snapshot.config;
+            self.inventory_source = snapshot.inventory_source;
+        }
+    }
+
+    pub fn has_unsaved_categories(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.config.categories != self.config.categories)
     }
 
     pub fn exit_edit_mode(&mut self) {
         self.editor = None;
+        self.snapshot = None;
         self.mode = Mode::Browse;
         self.ensure_valid_selection();
     }
@@ -612,7 +709,7 @@ mod tests {
         );
         assert!(!app.favorites.is_favorite("eu/west", "db"));
 
-        app.apply_inventory(Inventory {
+        let inventory = Inventory {
             categories: vec![Category {
                 name: "eu/west".into(),
                 icon: None,
@@ -622,7 +719,8 @@ mod tests {
                     ..Host::default()
                 }],
             }],
-        });
+        };
+        app.apply_inventory(inventory, dir.path().join("shared.yaml"));
         assert_eq!(app.config.categories.len(), 1);
         assert!(app.favorites.is_favorite("eu/west", "db"));
     }
@@ -693,6 +791,82 @@ mod tests {
             FavoritesStore::default(),
             TerminalLauncher::detect(None),
         )
+    }
+
+    fn app_with_two_categories(dir: &tempfile::TempDir) -> App {
+        let host = |name: &str| Host {
+            name: name.into(),
+            ip: "10.0.0.1".into(),
+            ..Host::default()
+        };
+        let category = |name: &str, hosts: Vec<Host>| Category {
+            name: name.into(),
+            icon: None,
+            hosts,
+        };
+        App::new(
+            Config {
+                categories: vec![
+                    category("home", vec![host("nas")]),
+                    category("prod", vec![host("p1"), host("p2")]),
+                ],
+                ..Config::default()
+            },
+            dir.path().join("config.yaml"),
+            SyncStatus::Disabled,
+            HistoryStore::load(&dir.path().join("history.yaml")),
+            FavoritesStore::load(&dir.path().join("favorites.yaml")),
+            TerminalLauncher::detect(None),
+        )
+    }
+
+    fn selected(app: &App) -> &str {
+        &app.selected_host_with_category().expect("selection").0.name
+    }
+
+    #[test]
+    fn store_updates_keep_the_selected_host() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut app = app_with_two_categories(&dir);
+        app.categories_state.select(Some(1));
+        app.hosts_state.select(Some(1));
+
+        assert!(app.update_stores(|favorites, _| {
+            favorites.toggle("prod", "p2");
+            favorites.save()
+        }));
+        assert_eq!(selected(&app), "p2");
+        for name in ["p1", "p2"] {
+            app.update_stores(|_, history| {
+                history.record(name, "10.0.0.1", "prod");
+                history.save()
+            });
+            assert_eq!(selected(&app), "p2");
+        }
+
+        app.categories_state.select(Some(0));
+        app.hosts_state.select(Some(1));
+        assert_eq!(selected(&app), "p1");
+        app.update_stores(|_, history| {
+            history.record("p1", "10.0.0.1", "prod");
+            history.save()
+        });
+        assert_eq!(selected(&app), "p1");
+    }
+
+    #[test]
+    fn store_updates_keep_what_another_window_saved() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut first = app_with_two_categories(&dir);
+        let mut second = app_with_two_categories(&dir);
+        for (app, host) in [(&mut first, "p1"), (&mut second, "p2")] {
+            app.update_stores(|favorites, _| {
+                favorites.toggle("prod", host);
+                favorites.save()
+            });
+        }
+        let saved = FavoritesStore::load(&dir.path().join("favorites.yaml"));
+        assert!(saved.is_favorite("prod", "p1") && saved.is_favorite("prod", "p2"));
     }
 
     #[test]

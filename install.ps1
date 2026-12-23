@@ -10,13 +10,11 @@ function Get-LatestTag {
     $tag = $release.tag_name
 
     if (-not $tag) {
-        Write-Error 'Failed to fetch latest release tag from GitHub API'
-        exit 1
+        throw 'Failed to fetch latest release tag from GitHub API'
     }
 
     if ($tag -notmatch '^v\d+\.\d+\.\d+') {
-        Write-Error "Unexpected tag format: $tag"
-        exit 1
+        throw "Unexpected tag format: $tag"
     }
 
     return $tag
@@ -40,7 +38,8 @@ $InstalledVersion = Get-InstalledVersion
 
 if ($InstalledVersion -eq $LatestVersion) {
     Write-Host "Already up to date (v$LatestVersion)"
-    exit 0
+    # Not `exit`: under `irm | iex` that would close the user's session.
+    return
 }
 
 $AssetName   = 'hoppr-windows-x86_64.zip'
@@ -59,8 +58,7 @@ try {
     $ExtractedBinary = Get-ChildItem -Path $TempDir -Filter $BinaryName -Recurse |
                        Select-Object -First 1
     if (-not $ExtractedBinary) {
-        Write-Error "Binary not found in archive — unexpected archive layout"
-        exit 1
+        throw "Binary not found in archive — unexpected archive layout"
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

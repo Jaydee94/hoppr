@@ -6,7 +6,7 @@
 //! [`Action`] and performed by [`handle_editor_key`] once the editor borrow
 //! has ended.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::{
@@ -98,22 +98,19 @@ pub fn handle_editor_key(
 fn perform(app: &mut App, action: Action, redraw: &mut Redraw<'_>) -> Result<()> {
     match action {
         Action::None => {}
-        Action::Save => save_config(app, redraw)?,
+        Action::Save => {
+            save_config(app, redraw)?;
+        }
         Action::Exit => app.exit_edit_mode(),
         Action::SaveAndExit => {
-            save_config(app, redraw)?;
-            app.exit_edit_mode();
+            if save_config(app, redraw)? {
+                app.exit_edit_mode();
+            } else if let Some(editor) = app.editor.as_mut() {
+                editor.pending_exit = false;
+            }
         }
         Action::DiscardAndExit => {
-            // If the config has never been saved, reload fails and we
-            // simply drop the in-memory edits via exit_edit_mode below.
-            if let Ok(cfg) = Config::load_from_path(&app.config_path) {
-                app.config = cfg;
-            } else {
-                // Without a file to reload, the edited config stays live, so
-                // the stores have to follow its renames after all.
-                migrate_renamed_entries(app);
-            }
+            app.restore_snapshot();
             app.exit_edit_mode();
         }
         Action::TestConnection => {
@@ -240,7 +237,7 @@ fn handle_categories(
     modifiers: KeyModifiers,
 ) -> Action {
     if editor.filter_focus && !is_save_chord(code, modifiers) {
-        handle_category_filter_input(editor, config, code, modifiers);
+        handle_filter_input(editor, config, code, modifiers);
         return Action::None;
     }
     let code = match list_key(code, modifiers) {
@@ -279,6 +276,7 @@ fn handle_categories(
         KeyCode::Char('d') if !config.categories.is_empty() => {
             if let Some(cat) = config.categories.get(editor.categories_index) {
                 editor.request_delete(PendingDelete::Category {
+                    index: editor.categories_index,
                     name: cat.name.clone(),
                 });
             }
@@ -295,7 +293,7 @@ fn handle_hosts(
     modifiers: KeyModifiers,
 ) -> Action {
     if editor.filter_focus && !is_save_chord(code, modifiers) {
-        handle_host_filter_input(editor, config, code, modifiers);
+        handle_filter_input(editor, config, code, modifiers);
         return Action::None;
     }
     let code = match list_key(code, modifiers) {
@@ -360,8 +358,9 @@ fn handle_hosts(
                 && let Some(host) = cat.hosts.get(editor.hosts_index)
             {
                 editor.request_delete(PendingDelete::Host {
-                    category_name: cat.name.clone(),
-                    host_name: host.name.clone(),
+                    category_index: editor.categories_index,
+                    host_index: editor.hosts_index,
+                    name: host.name.clone(),
                 });
             }
         }
@@ -703,71 +702,45 @@ fn step_visible<T>(visible: &[(usize, T)], current: usize, step: Step) -> Option
     Some(visible[next].0)
 }
 
-fn handle_category_filter_input(
+/// Filter input of the Categories and Hosts views. Confirming or narrowing
+/// the query keeps the highlight on something visible.
+fn handle_filter_input(
     editor: &mut EditorState,
     config: &Config,
     code: KeyCode,
     modifiers: KeyModifiers,
 ) {
+    let in_hosts = editor.view == EditorView::Hosts;
+    let filter = if in_hosts {
+        &mut editor.host_filter
+    } else {
+        &mut editor.category_filter
+    };
     match code {
         KeyCode::Esc => {
             editor.filter_focus = false;
+            return;
         }
-        KeyCode::Enter => {
-            editor.filter_focus = false;
-            if let Some((first_index, _)) = editor.visible_categories(config).first() {
-                editor.categories_index = *first_index;
-            }
-        }
+        KeyCode::Enter => editor.filter_focus = false,
         KeyCode::Backspace => {
-            if let Some(buf) = editor.category_filter.as_mut() {
-                buf.pop();
+            if let Some(query) = filter.as_mut() {
+                query.pop();
             }
+            return;
         }
         _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                editor
-                    .category_filter
-                    .get_or_insert_with(String::new)
-                    .push(ch);
-                // Keep the highlight on something visible while the query narrows.
-                if let Some((first_index, _)) = editor.visible_categories(config).first() {
-                    editor.categories_index = *first_index;
-                }
-            }
+            let Some(ch) = typed_char(code, modifiers) else {
+                return;
+            };
+            filter.get_or_insert_default().push(ch);
         }
     }
-}
-
-fn handle_host_filter_input(
-    editor: &mut EditorState,
-    config: &Config,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-) {
-    match code {
-        KeyCode::Esc => {
-            editor.filter_focus = false;
+    if in_hosts {
+        if let Some((first, _)) = editor.visible_hosts(config).first() {
+            editor.hosts_index = *first;
         }
-        KeyCode::Enter => {
-            editor.filter_focus = false;
-            if let Some((first_index, _)) = editor.visible_hosts(config).first() {
-                editor.hosts_index = *first_index;
-            }
-        }
-        KeyCode::Backspace => {
-            if let Some(buf) = editor.host_filter.as_mut() {
-                buf.pop();
-            }
-        }
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                editor.host_filter.get_or_insert_with(String::new).push(ch);
-                if let Some((first_index, _)) = editor.visible_hosts(config).first() {
-                    editor.hosts_index = *first_index;
-                }
-            }
-        }
+    } else if let Some((first, _)) = editor.visible_categories(config).first() {
+        editor.categories_index = *first;
     }
 }
 
@@ -816,7 +789,7 @@ fn flash(app: &mut App, msg: impl Into<String>) {
     }
 }
 
-/// Run a sync (clone or fast-forward pull) using the persisted config.
+/// Run a sync (clone or pull) using the persisted config.
 ///
 /// Requires the form to have been applied first, so the new settings are
 /// visible to [`SyncContext::from`]. Blocks the UI thread.
@@ -825,10 +798,14 @@ fn sync_pull_now(app: &mut App, redraw: &mut Redraw<'_>) -> Result<()> {
         flash(app, "Apply (↩) the form before syncing");
         return Ok(());
     };
-    let Some(ctx) = SyncContext::from(sync_cfg) else {
+    let Some(mut ctx) = SyncContext::from(sync_cfg) else {
         flash(app, "Set a repo URL first");
         return Ok(());
     };
+    if refuse_to_replace_unsaved_edits(app) {
+        return Ok(());
+    }
+    ctx.auto_pull = true;
     flash(app, "Syncing …");
     redraw(app)?;
     run_sync(app, &ctx, "Sync", "Sync failed");
@@ -843,7 +820,7 @@ fn sync_clone_if_missing(app: &mut App, redraw: &mut Redraw<'_>) -> Result<()> {
     let Some(ctx) = app.config.sync.as_ref().and_then(SyncContext::from) else {
         return Ok(());
     };
-    if sync::local_repo_ready(&ctx) {
+    if sync::local_repo_ready(&ctx) || refuse_to_replace_unsaved_edits(app) {
         return Ok(());
     }
     flash(app, format!("Cloning into {} …", ctx.local_clone.display()));
@@ -852,18 +829,31 @@ fn sync_clone_if_missing(app: &mut App, redraw: &mut Redraw<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Loading the shared inventory replaces the categories on screen, so edits
+/// to them have to be saved or discarded first.
+fn refuse_to_replace_unsaved_edits(app: &mut App) -> bool {
+    let unsaved = app.has_unsaved_categories();
+    if unsaved {
+        flash(app, "Unsaved category or host edits · Ctrl+S first");
+    }
+    unsaved
+}
+
+/// Show the inventory in the clone and note that it came from there.
+fn load_shared_inventory(app: &mut App, ctx: &SyncContext) -> Result<()> {
+    let inventory = sync::load_inventory(ctx)?.unwrap_or_else(|| app.config.to_inventory());
+    app.apply_inventory(inventory, ctx.tracked_path());
+    Ok(())
+}
+
 /// Clone or pull, load the shared inventory and report the result on the
 /// editor's flash line, prefixed with `done` or `failed`.
 fn run_sync(app: &mut App, ctx: &SyncContext, done: &str, failed: &str) {
-    match sync::ensure_repo(ctx) {
+    let outcome =
+        sync::ensure_repo(ctx).and_then(|status| load_shared_inventory(app, ctx).map(|()| status));
+    match outcome {
         Ok(status) => {
             app.sync_status = status;
-            let tracked = ctx.tracked_path();
-            if tracked.exists()
-                && let Ok(inv) = Inventory::load_from_path(&tracked)
-            {
-                app.apply_inventory(inv);
-            }
             app.record_sync(sync::has_uncommitted_changes(ctx).ok());
             flash(app, format!("{done} · {}", status.label()));
         }
@@ -880,76 +870,113 @@ fn migrate_renamed_entries(app: &mut App) {
     let Some(editor) = app.editor.as_mut() else {
         return;
     };
-    let mut favorites_changed = false;
-    let mut history_changed = false;
-    for rename in std::mem::take(&mut editor.pending_renames) {
-        match rename {
-            Rename::Category { from, to } => {
-                favorites_changed |= app.favorites.rename_category(&from, &to);
-                history_changed |= app.history.rename_category(&from, &to);
-            }
-            Rename::Host {
-                category,
-                from_name,
-                from_ip,
-                to_name,
-                to_ip,
-            } => {
-                if from_name != to_name {
-                    favorites_changed |= app.favorites.rename_host(&category, &from_name, &to_name);
+    let renames = std::mem::take(&mut editor.pending_renames);
+    if renames.is_empty() {
+        return;
+    }
+    app.update_stores(|favorites, history| {
+        for rename in renames {
+            match rename {
+                Rename::Category { from, to } => {
+                    favorites.rename_category(&from, &to);
+                    history.rename_category(&from, &to);
                 }
-                history_changed |=
-                    app.history
-                        .rename_host(&category, (&from_name, &from_ip), (&to_name, &to_ip));
+                Rename::Host {
+                    category,
+                    from_name,
+                    from_ip,
+                    to_name,
+                    to_ip,
+                } => {
+                    if from_name != to_name {
+                        favorites.rename_host(&category, &from_name, &to_name);
+                    }
+                    history.rename_host(&category, (&from_name, &from_ip), (&to_name, &to_ip));
+                }
             }
         }
-    }
-    if favorites_changed {
-        let _ = app.favorites.save();
-    }
-    if history_changed {
-        let _ = app.history.save();
-    }
+        favorites.save().and(history.save())
+    });
 }
 
-fn save_config(app: &mut App, redraw: &mut Redraw<'_>) -> Result<()> {
-    app.config.save(&app.config_path)?;
-    migrate_renamed_entries(app);
+/// Write what the editor changed. Categories that came from the sync clone
+/// go back there, and the ones in the config file are left as they are.
+fn write_config(app: &App) -> Result<()> {
+    let mut local = app.config.clone();
+    if let (Some(source), Some(sync_cfg)) = (&app.inventory_source, &app.config.sync) {
+        let ctx = SyncContext::from(sync_cfg)
+            .filter(|ctx| ctx.tracked_path() == *source && sync::local_repo_ready(ctx));
+        let inventory = app.config.to_inventory();
+        if ctx.is_none() && app.has_unsaved_categories() {
+            bail!("these hosts come from the previous sync settings; discard, then Pull now");
+        }
+        // Compared by content so that saving other settings does not turn a
+        // hand-formatted inventory into an unpushed change.
+        if ctx.is_some() && Inventory::load_from_path(source).ok().as_ref() != Some(&inventory) {
+            inventory.save_to_path(source)?;
+        }
+        local.categories = Config::load_or_default(&app.config_path)?.categories;
+    }
+    local.save(&app.config_path)
+}
+
+/// Returns `false`, with the reason on the flash line, when nothing could be
+/// saved; the edits then stay open.
+fn save_config(app: &mut App, redraw: &mut Redraw<'_>) -> Result<bool> {
+    if let Err(err) = write_config(app) {
+        flash(app, format!("Not saved: {err:#}"));
+        return Ok(false);
+    }
+    if app.config.sync.is_none() {
+        app.inventory_source = None;
+    }
+    app.take_snapshot();
     if let Some(editor) = app.editor.as_mut() {
         editor.dirty = false;
         editor.flash("Saved");
     }
     app.set_status_success(format!("Saved to {}", app.config_path.display()));
+    migrate_renamed_entries(app);
 
-    if let Some(sync_cfg) = app.config.sync.as_ref() {
-        if sync_cfg.auto_push.unwrap_or(false) {
-            if let Some(ctx) = SyncContext::from(sync_cfg) {
-                flash(app, "Saved · pushing …");
-                app.set_status("Pushing inventory upstream …");
-                redraw(app)?;
-                flash(app, "Saved");
-                let inventory = app.config.to_inventory();
-                let outcome = inventory
-                    .save_to_path(ctx.tracked_path())
-                    .and_then(|()| sync::commit_and_push(&ctx, "chore: update hoppr inventory"));
-                match outcome {
-                    Ok(()) => {
-                        app.set_status_success("Auto-pushed inventory upstream");
-                        app.record_sync(Some(false));
-                    }
-                    Err(err) => {
-                        flash(app, "Saved locally · push failed");
-                        app.set_status_error(format!("Auto-push failed: {err:#}"));
-                    }
-                }
-            }
-        } else {
-            // No auto-push — refresh the dirty flag so the chip reflects
-            // that the local clone now has uncommitted edits waiting.
+    let Some(ctx) = app.config.sync.as_ref().and_then(SyncContext::from) else {
+        app.sync_status = SyncStatus::Disabled;
+        app.sync_dirty = None;
+        return Ok(true);
+    };
+    let auto_push = app.config.sync.as_ref().and_then(|sync| sync.auto_push);
+    if !auto_push.unwrap_or(false) {
+        // Refresh the dirty flag so the chip reflects that the local clone
+        // now has uncommitted edits waiting.
+        app.sync_dirty = sync::probe_dirty(app.config.sync.as_ref());
+        return Ok(true);
+    }
+
+    flash(app, "Saved · pushing …");
+    app.set_status("Pushing inventory upstream …");
+    redraw(app)?;
+    flash(app, "Saved");
+    // Seeds a repo without an inventory. Read from the config file, because
+    // the list on screen may still be the one of a previously synced repo.
+    let outcome = Config::load_or_default(&app.config_path)
+        .and_then(|config| {
+            let message = "chore: update hoppr inventory";
+            sync::push_inventory(&ctx, &config.to_inventory(), message)
+        })
+        .and_then(|()| load_shared_inventory(app, &ctx));
+    match outcome {
+        Ok(()) => {
+            app.take_snapshot();
+            app.sync_status = SyncStatus::UpToDate;
+            app.set_status_success("Auto-pushed inventory upstream");
+            app.record_sync(Some(false));
+        }
+        Err(err) => {
+            flash(app, "Saved locally · push failed");
+            app.set_status_error(format!("Auto-push failed: {err:#}"));
             app.sync_dirty = sync::probe_dirty(app.config.sync.as_ref());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1176,6 +1203,114 @@ mod tests {
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(app.mode, Mode::Browse);
         assert_eq!(app.config.categories.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_editor_and_its_edits() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut app = editing_app(&dir);
+        std::fs::create_dir(dir.path().join("config.yaml.tmp")).expect("mkdir");
+        app.config.categories[0].name = "renamed".into();
+        app.editor.as_mut().expect("editor open").dirty = true;
+
+        ctrl_s(&mut app);
+        assert!(flash_of(&app).starts_with("Not saved: "));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.mode, Mode::Edit);
+        assert!(editor(&app).dirty && !editor(&app).pending_exit);
+        assert_eq!(app.config.categories[0].name, "renamed");
+    }
+
+    /// An app showing the inventory (category `team`) of a local clone,
+    /// while its config file lists the category `mine`.
+    fn synced_app(dir: &TempDir) -> (App, SyncContext) {
+        let remote = dir.path().join("remote.git");
+        git2::Repository::init_bare(&remote).expect("init");
+        let clone = dir.path().join("clone");
+        let repo = git2::Repository::init_opts(
+            &clone,
+            git2::RepositoryInitOptions::new().initial_head("main"),
+        )
+        .expect("init");
+        let url = remote.to_string_lossy().into_owned();
+        repo.remote("origin", &url).expect("remote");
+
+        let mut app = editing_app(dir);
+        app.config.sync = Some(crate::config::SyncConfig {
+            repo: Some(url),
+            local: Some(clone.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        app.config.categories[0].name = "mine".into();
+        app.config.save(&app.config_path).expect("save config");
+        app.config.categories[0].name = "team".into();
+
+        let ctx = SyncContext::from(app.config.sync.as_ref().expect("sync")).expect("repo");
+        let shared = app.config.to_inventory();
+        shared.save_to_path(ctx.tracked_path()).expect("save");
+        app.apply_inventory(shared, ctx.tracked_path());
+        app.enter_edit_mode();
+        (app, ctx)
+    }
+
+    #[test]
+    fn edits_to_shared_hosts_are_saved_to_the_clone_only() {
+        let dir = TempDir::new().expect("tempdir");
+        let (mut app, ctx) = synced_app(&dir);
+        app.config.categories[0].hosts[0].name = "renamed".into();
+        app.config.defaults.port = 2200;
+
+        ctrl_s(&mut app);
+        assert_eq!(flash_of(&app), ""); // the menu only saves a dirty editor
+        app.editor.as_mut().expect("editor open").dirty = true;
+        ctrl_s(&mut app);
+        assert_eq!(flash_of(&app), "Saved");
+        assert_eq!(app.sync_dirty, Some(true));
+        let shared = Inventory::load_from_path(ctx.tracked_path()).expect("load");
+        assert_eq!(shared.categories[0].hosts[0].name, "renamed");
+        let local = Config::load_from_path(&app.config_path).expect("load");
+        assert_eq!(local.defaults.port, 2200);
+        assert_eq!(local.categories[0].name, "mine");
+        assert_eq!(local.categories[0].hosts[0].name, "gateway");
+    }
+
+    #[test]
+    fn discard_keeps_the_shared_hosts() {
+        let dir = TempDir::new().expect("tempdir");
+        let (mut app, _) = synced_app(&dir);
+        app.config.categories.clear();
+        let state = app.editor.as_mut().expect("editor open");
+        state.dirty = true;
+        state.pending_exit = true;
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.config.categories[0].name, "team");
+    }
+
+    #[test]
+    fn pull_now_does_not_replace_unsaved_host_edits() {
+        let dir = TempDir::new().expect("tempdir");
+        let (mut app, _) = synced_app(&dir);
+        app.config.categories[0].name = "edited".into();
+        let state = app.editor.as_mut().expect("editor open");
+        state.view = EditorView::Sync;
+        state.sync_field = SYNC_BTN_SYNC;
+        press(&mut app, KeyCode::Enter);
+        assert!(flash_of(&app).starts_with("Unsaved category or host edits"));
+        assert_eq!(app.config.categories[0].name, "edited");
+    }
+
+    #[test]
+    fn hosts_of_a_previous_repo_are_not_saved_into_another() {
+        let dir = TempDir::new().expect("tempdir");
+        let (mut app, ctx) = synced_app(&dir);
+        app.config.sync.as_mut().expect("sync").repo = Some("https://example.com/new".into());
+        app.config.categories[0].name = "edited".into();
+        app.editor.as_mut().expect("editor open").dirty = true;
+        ctrl_s(&mut app);
+        assert!(flash_of(&app).starts_with("Not saved: "));
+        let shared = Inventory::load_from_path(ctx.tracked_path()).expect("load");
+        assert_eq!(shared.categories[0].name, "team");
     }
 
     #[test]

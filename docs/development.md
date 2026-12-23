@@ -34,7 +34,10 @@ cargo run -- --config ./tmp/demo.yaml   # isolated config
 To test the sync flow without a real remote, point `sync.repo` at a local bare repo:
 
 ```bash
-git init --bare /tmp/hoppr-remote.git
+git init --bare -b main /tmp/hoppr-remote.git
+git clone /tmp/hoppr-remote.git /tmp/hoppr-seed      # the branch needs a first commit
+git -C /tmp/hoppr-seed commit --allow-empty -m init
+git -C /tmp/hoppr-seed push origin HEAD:main
 cargo run -- config init
 yq -i '.sync.repo = "/tmp/hoppr-remote.git"' ~/.config/hoppr/config.yaml
 cargo run -- sync push -m "init"

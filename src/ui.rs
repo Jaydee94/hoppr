@@ -768,8 +768,8 @@ fn draw_pending_delete(frame: &mut Frame<'_>, editor: &EditorState, theme: &Them
         return;
     };
     let prompt = match pending {
-        PendingDelete::Category { name } => format!("Delete category \"{name}\"?"),
-        PendingDelete::Host { host_name, .. } => format!("Delete host \"{host_name}\"?"),
+        PendingDelete::Category { name, .. } => format!("Delete category \"{name}\"?"),
+        PendingDelete::Host { name, .. } => format!("Delete host \"{name}\"?"),
     };
 
     let popup = centered_rect(50, 30, area);

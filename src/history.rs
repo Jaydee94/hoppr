@@ -2,13 +2,12 @@
 
 use std::{
     collections::VecDeque,
-    fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, macros::format_description};
+use time::{OffsetDateTime, UtcOffset, macros::format_description};
 
 use crate::{
     config::project_dirs,
@@ -28,11 +27,25 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
-    pub fn connected_at_display(&self) -> String {
+    /// Connection time in UTC, for machine-readable output.
+    pub fn connected_at_utc(&self) -> String {
+        self.connected_at_in(UtcOffset::UTC)
+    }
+
+    /// Connection time in the local time zone (UTC when it is unknown).
+    pub fn connected_at_local(&self) -> String {
+        let offset = OffsetDateTime::from_unix_timestamp(self.connected_at)
+            .ok()
+            .and_then(|dt| UtcOffset::local_offset_at(dt).ok())
+            .unwrap_or(UtcOffset::UTC);
+        self.connected_at_in(offset)
+    }
+
+    fn connected_at_in(&self, offset: UtcOffset) -> String {
         let fmt = format_description!("[year]-[month]-[day] [hour]:[minute]");
         OffsetDateTime::from_unix_timestamp(self.connected_at)
             .ok()
-            .and_then(|dt| dt.format(&fmt).ok())
+            .and_then(|dt| dt.to_offset(offset).format(&fmt).ok())
             .unwrap_or_else(|| "?".into())
     }
 }
@@ -50,15 +63,21 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     pub fn load(path: &Path) -> Self {
-        let entries = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| yaml_serde::from_str::<HistoryFile>(&s).ok())
-            .map(|f| f.entries)
-            .unwrap_or_default();
-        Self {
-            entries,
+        let mut store = Self {
+            entries: VecDeque::new(),
             path: path.to_owned(),
+        };
+        if let Err(err) = store.reload() {
+            eprintln!("hoppr: {err:#}");
         }
+        store
+    }
+
+    /// Pick up what other hoppr windows saved. Call it before a change, as
+    /// [`Self::save`] writes the whole file.
+    pub fn reload(&mut self) -> Result<()> {
+        self.entries = storage::load_or_set_aside::<HistoryFile>(&self.path, "history")?.entries;
+        Ok(())
     }
 
     /// Put a connection at the front, replacing the entry it already has.
@@ -163,9 +182,24 @@ pub fn default_history_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn connection_time_follows_the_offset() {
+        let entry = HistoryEntry {
+            host_name: "a".into(),
+            ip: "b".into(),
+            category: "c".into(),
+            connected_at: 1_700_000_000,
+        };
+        assert_eq!(entry.connected_at_utc(), "2023-11-14 22:13");
+        let berlin = UtcOffset::from_hms(1, 0, 0).unwrap();
+        assert_eq!(entry.connected_at_in(berlin), "2023-11-14 23:13");
+    }
 
     #[test]
     fn record_deduplicates_and_moves_to_front() {

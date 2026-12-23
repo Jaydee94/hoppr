@@ -16,11 +16,17 @@ The synced file is an **inventory**, not a full configuration. Connection defaul
 When `sync.repo` is set, every launch of `hoppr` does:
 
 1. If `~/.local/share/hoppr/config-repo` (or your `sync.local`) doesn't exist, **clone** it.
-2. Otherwise, **fast-forward pull** the configured branch (skipped when `auto_pull: false`).
-3. Read the tracked file as an inventory and replace the in-memory `categories` with what the team published.
+2. Otherwise, **pull** the configured branch (skipped when `auto_pull: false`). Edits you have not pushed yet are merged back on top of what was pulled.
+3. Read the tracked file **in the clone** and use its `categories`. This also happens when the pull was skipped or failed, so you see the last known state offline.
 4. Continue with the merged configuration (local `defaults` + shared `categories`).
 
-Writes go the other direction — the local categories are the source of truth. Use `hoppr sync push` (or set `auto_push: true`) to write the inventory subset back into the clone, commit, and push. Your `defaults` and `sync` stanzas stay out of the repo.
+**The file in the clone is the source of truth for hosts.** The in-TUI editor saves host and category edits there, where they wait as an uncommitted change (`! unpushed`) until `hoppr sync push` or `auto_push: true` publishes them. Your `defaults` and `sync` stanzas stay out of the repo.
+
+`categories` in your local `config.yaml` are neither shown nor shared while sync is active, and hoppr leaves them untouched. The one exception is a repo that does not contain the tracked file yet: the first push seeds it from them. To add your own hosts to an existing inventory, enter them in the TUI or edit the file in the clone (`hoppr sync status` prints the path).
+
+### When two people edit at the same time
+
+`push` pulls first and merges per host, matched by category and host name. Different hosts never get in each other's way. If both sides changed the *same* host differently, or a category or host name occurs twice, hoppr stops with an error that names it and changes nothing. Resolve it by hand in the clone directory, for example with `git stash && git pull && git stash pop`.
 
 git operations use **libgit2** (vendored, with bundled libssh2 + OpenSSL). Both HTTPS (`https://…`) and SSH (`git@host:…` / `ssh://…`) repo URLs are supported, and there is no runtime dependency on the system `git` / `ssh` binaries.
 
@@ -33,7 +39,7 @@ Three action buttons sit underneath the form. Tab/↑↓ moves focus through the
 ### What each button does
 
 - **[Test]** — _read-only probe._ Runs a credentialed `ls-remote` against the URL currently in the form. Nothing is written to disk, so you can confirm SSH keys / tokens before committing the config.
-- **[Pull now]** — _apply + pull._ Applies the form and then clones (first run) or fast-forward pulls. The latest inventory is loaded into the running session as soon as the network call finishes. The local `config.yaml` is **not** rewritten.
+- **[Pull now]** — _apply + pull._ Applies the form and then clones (first run) or pulls, even with `auto_pull: false`. Refused while category or host edits are unsaved, because the pulled list would replace them. The latest inventory is loaded into the running session as soon as the network call finishes. The local `config.yaml` is **not** rewritten.
 - **[Save & push]** — _write + push if auto._ Applies the form and writes the local config to disk. When `auto-push` is on, the inventory is committed and pushed upstream in the same step. The push blocks the UI for the length of the git round-trip; `Saved · pushing …` is shown meanwhile and the status bar reports the outcome. If the push fails the config is still written: the editor footer reads `Saved locally · push failed` and the status bar carries the error. `Ctrl+S` does the same from any field of the form. If the form does not validate, the error is shown and nothing is written.
 
 Pressing `Enter` while focused on a plain text field still applies the form silently — and triggers an auto-clone if `sync.local` is missing — so the form remains usable for keyboard-only flows.
@@ -53,7 +59,7 @@ sync:
 | field       | default                              | notes                                                                 |
 | ----------- | ------------------------------------ | --------------------------------------------------------------------- |
 | `repo`      | _none_                               | When unset, sync is disabled. HTTPS or SSH URL.                       |
-| `branch`    | `main`                               | Must already exist on the remote.                                     |
+| `branch`    | `main`                               | Must already exist on the remote, with at least one commit.           |
 | `path`      | `config.yaml`                        | Inventory file path inside the repo. Multiple roles can share one repo with different file paths. |
 | `local`     | platform data dir                    | Where hoppr clones the repo. `~` expansion is supported.              |
 | `auto_pull` | `true` when `repo` is set            | Set to `false` to bypass the pull on every launch.                    |
@@ -99,8 +105,8 @@ SSH passphrase-protected keys are only usable via the agent — load them with `
 ## CLI
 
 ```bash
-hoppr sync pull                      # one-shot fast-forward pull
-hoppr sync push -m "feat: add lab"   # commit + push
+hoppr sync pull                      # one-shot pull, even with auto_pull: false
+hoppr sync push -m "feat: add lab"   # pull, merge, commit + push
 hoppr sync status                    # show repo / branch / dirty
 hoppr --no-sync                      # bypass auto-pull for one launch
 hoppr --sync ls                      # opt-in to a sync even with auto_pull: false
@@ -117,13 +123,17 @@ The sync chip in the footer encodes its state with a glyph **and** a colour, so 
 | `✕ sync error` | red    | The pull or push attempt failed; check the status line.    |
 | `✓ synced`   | green   | Pull succeeded; the local clone is at the remote tip.      |
 | `↻ synced`   | accent  | Pull pulled new commits that changed the inventory.        |
-| `! unpushed` | warning | Suffix added when local commits have not been pushed yet.  |
+| `! unpushed` | warning | Suffix added when saved host edits are not pushed yet.     |
 
 ## Safety
 
-- Pulls are **fast-forward only**. If the remote and local have diverged, hoppr refuses to merge — resolve it by hand in the clone directory and try again.
-- A push that would race against a remote update fails. Re-pull and try again.
-- The pull happens **before** the YAML is parsed; a corrupt upstream file will surface as a startup error, not silently override your local state.
+- A pull moves the clone to the remote tip and re-applies unpushed host edits. During the switch the previous file is kept as `<path>.unpushed` in the clone. If hoppr is interrupted there, later pulls refuse to run until you have copied what you need from that file and deleted it.
+- hoppr only ever publishes the tracked file. If the clone holds local commits that touch *other* files, pull and push stop until you push or drop them with git; other *staged* files stop a push. Uncommitted edits of other files only stop a pull that would overwrite them.
+- If the tracked file was deleted from the clone, hoppr reports it instead of seeding the repo from your local `config.yaml`.
+- A push that fails (offline, rejected, raced) leaves your edit as an unpushed change. Run it again.
+- The clone has to match `sync.repo` and `sync.branch`. After changing either, hoppr refuses to read from or push to the old clone until you remove it or set a different `sync.local`.
+- An unreachable server is given up on after 5 s without a connection or 10 s without a response; hoppr then continues with the last known inventory.
+- A corrupt upstream file is reported as an error and is not merged into unpushed edits.
 - Writes go via a `*.tmp` sibling + rename, so an interrupted save can't truncate your config.
 - The saved config file is created with mode `0600` on Unix, so it is never readable by other users, not even while it is being written.
 - Credentials embedded in the repo URL are redacted in error messages and `hoppr sync status` output: an HTTP(S) URL loses its whole `user:token@` part, any other `scheme://` URL (`ssh://`, `git://`, …) keeps the user name and loses only `:password`.

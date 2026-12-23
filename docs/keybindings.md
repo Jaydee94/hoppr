@@ -29,6 +29,10 @@ Two virtual categories appear at the top of the category list when they have con
 - **🕒 Recent** — last 10 connections you made (persisted across sessions).
 - **★ Starred** — hosts you marked with `f`. Select a host and press `f` again to unstar.
 
+If a connection fails (`ssh` exits with `255`), hoppr waits for `Enter` before it returns, so the error stays readable, and the attempt is not added to Recent. A connection that drops later ends with the same code and is treated the same way.
+
+Several hoppr windows can be open at once: a star or connection is added to what the others have saved. A favorites or history file that cannot be read is kept as `favorites.yaml.bak` / `history.yaml.bak`.
+
 Both virtual categories support the normal search query and vim navigation.
 
 Stars and history entries are stored by category and host name (history also by IP). When you rename a category, rename a host or change its IP in the settings editor, they follow along as soon as the change is saved; discarding the edit leaves them untouched. Renames made by editing the YAML by hand or arriving through a sync pull are not tracked.
@@ -50,7 +54,9 @@ everything. `Ctrl+A` widens the same matching across all categories at once.
 
 Open with `e`. Esc returns to the previous screen.
 
-If the editor has unsaved changes when you press `Esc` on the settings menu, hoppr shows an **unsaved changes prompt** instead of silently writing the config. Choose `[s]` to save and exit, `[d]` to discard your edits (reloads the file from disk), or `[c]` (or `Esc`) to cancel and stay in the editor.
+If the config cannot be written, the reason is shown and the editor stays open with your edits.
+
+If the editor has unsaved changes when you press `Esc` on the settings menu, hoppr shows an **unsaved changes prompt** instead of silently writing the config. Choose `[s]` to save and exit, `[d]` to discard your edits (back to what was last loaded or saved), or `[c]` (or `Esc`) to cancel and stay in the editor.
 
 | key                  | action                                                      |
 | -------------------- | ----------------------------------------------------------- |
@@ -104,7 +110,7 @@ Text inputs — the add / edit forms, connection defaults, the sync form, the li
 | `Enter` on a text field  | Apply the form (auto-clones the repo if missing locally)               |
 | `Enter` on a toggle      | Flip the boolean                                                       |
 | `[Test]`                 | Read-only probe — `ls-remote` against the URL currently in the form    |
-| `[Pull now]`             | Apply the form, then clone or fast-forward pull (no local write)       |
+| `[Pull now]`             | Apply the form, then clone or pull (`config.yaml` is not written)      |
 | `[Save & push]`          | Apply the form, write the local config to disk, push if `auto_push`    |
 | `Ctrl+S`                 | Same as the `[Save & push]` button, from any field                     |
 | `Esc`                    | Apply the form if it was edited (no clone, no pull), back to the menu  |

@@ -26,6 +26,9 @@ pub struct HostForm {
     pub fields: [String; 7], // name, ip, user, port, cmd, command_program, command_args
     pub focused: usize,
     pub submitted_once: bool,
+    /// The host as it was before the edit. Fields the user leaves alone are
+    /// taken from here, since the text inputs cannot express every value.
+    original: Option<Host>,
 }
 
 impl HostForm {
@@ -52,16 +55,17 @@ impl HostForm {
             fields: Default::default(),
             focused: 0,
             submitted_once: false,
+            original: None,
         }
     }
 
-    pub fn new_edit(category_index: usize, host_index: usize, host: &Host) -> Self {
+    fn fields_of(host: &Host) -> [String; 7] {
         let (program, args) = match host.command.as_ref() {
             Some(ConnectCommand::Program(p)) => (p.clone(), String::new()),
             Some(ConnectCommand::Template { program, args }) => (program.clone(), args.join(" ")),
             None => (String::new(), String::new()),
         };
-        let fields = [
+        [
             host.name.clone(),
             host.ip.clone(),
             host.user.clone().unwrap_or_default(),
@@ -69,14 +73,18 @@ impl HostForm {
             host.cmd.clone().unwrap_or_default(),
             program,
             args,
-        ];
+        ]
+    }
+
+    pub fn new_edit(category_index: usize, host_index: usize, host: &Host) -> Self {
         Self {
             mode_create: false,
             category_index,
             host_index: Some(host_index),
-            fields,
+            fields: Self::fields_of(host),
             focused: 0,
             submitted_once: false,
+            original: Some(host.clone()),
         }
     }
 
@@ -137,18 +145,27 @@ impl HostForm {
                     .map_err(|_| "Port must be a number 0-65535".to_string())?,
             )
         };
-        let user = empty_to_none(&self.fields[2]);
-        let cmd = empty_to_none(&self.fields[4]);
-        let program = empty_to_none(&self.fields[5]);
-        let args: Vec<String> = self.fields[6]
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
-        let command = match (program, args.is_empty()) {
-            (Some(program), true) => Some(ConnectCommand::Program(program)),
-            (Some(program), false) => Some(ConnectCommand::Template { program, args }),
-            (None, true) => None,
-            (None, false) => return Err("Args require a program".into()),
+        let before = self
+            .original
+            .as_ref()
+            .map(|host| (host, Self::fields_of(host)));
+        let untouched = |idx: usize| {
+            before
+                .as_ref()
+                .filter(|(_, fields)| fields[idx] == self.fields[idx])
+                .map(|(host, _)| *host)
+        };
+        let user = match untouched(2) {
+            Some(host) => host.user.clone(),
+            None => empty_to_none(&self.fields[2]),
+        };
+        let cmd = match untouched(4) {
+            Some(host) => host.cmd.clone(),
+            None => empty_to_none(&self.fields[4]),
+        };
+        let command = match untouched(5).and(untouched(6)) {
+            Some(host) => host.command.clone(),
+            None => self.edited_command(untouched(6).is_none())?,
         };
 
         Ok(Host {
@@ -159,6 +176,38 @@ impl HostForm {
             cmd,
             command,
         })
+    }
+
+    /// The command as typed. The Args input splits on spaces, so it cannot
+    /// carry an argument that contains one.
+    fn edited_command(&self, args_edited: bool) -> Result<Option<ConnectCommand>, String> {
+        let original_args = self
+            .original
+            .as_ref()
+            .and_then(|host| host.command.as_ref())
+            .and_then(ConnectCommand::args)
+            .unwrap_or_default();
+        let has_spaces = original_args
+            .iter()
+            .any(|a| a.contains(char::is_whitespace));
+        if has_spaces && args_edited && !self.fields[6].trim().is_empty() {
+            return Err("An arg contains spaces, edit the args in the YAML file".into());
+        }
+        let program = empty_to_none(&self.fields[5]);
+        let args: Vec<String> = if args_edited {
+            self.fields[6]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        } else {
+            original_args.to_vec()
+        };
+        match (program, args.is_empty()) {
+            (Some(program), true) => Ok(Some(ConnectCommand::Program(program))),
+            (Some(program), false) => Ok(Some(ConnectCommand::Template { program, args })),
+            (None, true) => Ok(None),
+            (None, false) => Err("Args require a program".into()),
+        }
     }
 }
 
@@ -239,12 +288,13 @@ impl CategoryForm {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingDelete {
-    Category {
-        name: String,
-    },
+    /// `name` is only shown in the prompt. Names may repeat, so the index
+    /// decides what is removed.
+    Category { index: usize, name: String },
     Host {
-        category_name: String,
-        host_name: String,
+        category_index: usize,
+        host_index: usize,
+        name: String,
     },
 }
 
@@ -368,24 +418,22 @@ impl EditorState {
             return false;
         };
         match pending {
-            PendingDelete::Category { name } => {
-                if let Some(idx) = config.categories.iter().position(|c| c.name == name) {
-                    config.categories.remove(idx);
+            PendingDelete::Category { index, .. } => {
+                if index < config.categories.len() {
+                    config.categories.remove(index);
                     self.dirty = true;
                     return true;
                 }
             }
             PendingDelete::Host {
-                category_name,
-                host_name,
+                category_index,
+                host_index,
+                ..
             } => {
-                if let Some(cat) = config
-                    .categories
-                    .iter_mut()
-                    .find(|c| c.name == category_name)
-                    && let Some(idx) = cat.hosts.iter().position(|h| h.name == host_name)
+                if let Some(cat) = config.categories.get_mut(category_index)
+                    && host_index < cat.hosts.len()
                 {
-                    cat.hosts.remove(idx);
+                    cat.hosts.remove(host_index);
                     self.dirty = true;
                     return true;
                 }
@@ -700,6 +748,47 @@ mod tests {
     }
 
     #[test]
+    fn host_form_keeps_untouched_values_it_cannot_express() {
+        let host = Host {
+            name: "edge".into(),
+            ip: "10.0.0.5".into(),
+            user: Some(String::new()),
+            command: Some(ConnectCommand::Template {
+                program: "ssh".into(),
+                args: vec!["-o".into(), "ProxyCommand=ssh -W %h:%p b".into()],
+            }),
+            ..Host::default()
+        };
+        let mut form = HostForm::new_edit(0, 0, &host);
+        form.fields[0] = "renamed".into();
+        let edited = form.to_host().expect("valid form");
+        assert_eq!(edited.user, host.user);
+        assert_eq!(edited.command, host.command);
+
+        form.fields[5] = "autossh".into();
+        let command = form.to_host().expect("valid form").command.expect("set");
+        assert_eq!(command.args().expect("args").len(), 2);
+
+        form.fields[6].push('x');
+        assert!(form.to_host().is_err());
+    }
+
+    #[test]
+    fn deleting_one_of_two_hosts_with_the_same_name_removes_the_chosen_one() {
+        let mut config = config_with(vec![("Ops", vec!["web", "web"])]);
+        config.categories[0].hosts[1].ip = "10.0.0.2".into();
+        let mut state = EditorState::from_config(&config);
+        state.request_delete(PendingDelete::Host {
+            category_index: 0,
+            host_index: 1,
+            name: "web".into(),
+        });
+        assert!(state.confirm_delete(&mut config));
+        assert_eq!(config.categories[0].hosts.len(), 1);
+        assert_eq!(config.categories[0].hosts[0].ip, "10.0.0.1");
+    }
+
+    #[test]
     fn host_form_rejects_args_without_program() {
         let mut form = HostForm::new_create(0);
         form.fields[0] = "edge".into();
@@ -891,10 +980,16 @@ mod tests {
     fn request_delete_stores_pending_state() {
         let mut state = EditorState::from_config(&Config::default());
         assert!(state.pending_delete.is_none());
-        state.request_delete(PendingDelete::Category { name: "ops".into() });
+        state.request_delete(PendingDelete::Category {
+            index: 0,
+            name: "ops".into(),
+        });
         assert_eq!(
             state.pending_delete,
-            Some(PendingDelete::Category { name: "ops".into() })
+            Some(PendingDelete::Category {
+                index: 0,
+                name: "ops".into()
+            })
         );
     }
 
@@ -902,7 +997,10 @@ mod tests {
     fn confirm_delete_removes_category_and_marks_dirty() {
         let mut config = config_with_one_host();
         let mut state = EditorState::from_config(&config);
-        state.request_delete(PendingDelete::Category { name: "ops".into() });
+        state.request_delete(PendingDelete::Category {
+            index: 0,
+            name: "ops".into(),
+        });
         assert!(state.confirm_delete(&mut config));
         assert!(config.categories.is_empty());
         assert!(state.dirty);
@@ -914,8 +1012,9 @@ mod tests {
         let mut config = config_with_one_host();
         let mut state = EditorState::from_config(&config);
         state.request_delete(PendingDelete::Host {
-            category_name: "ops".into(),
-            host_name: "web-01".into(),
+            category_index: 0,
+            host_index: 0,
+            name: "web-01".into(),
         });
         assert!(state.confirm_delete(&mut config));
         assert!(config.categories[0].hosts.is_empty());
@@ -937,6 +1036,7 @@ mod tests {
         let mut config = config_with_one_host();
         let mut state = EditorState::from_config(&config);
         state.request_delete(PendingDelete::Category {
+            index: 9,
             name: "missing".into(),
         });
         assert!(!state.confirm_delete(&mut config));
@@ -950,8 +1050,9 @@ mod tests {
         let config = config_with_one_host();
         let mut state = EditorState::from_config(&config);
         state.request_delete(PendingDelete::Host {
-            category_name: "ops".into(),
-            host_name: "web-01".into(),
+            category_index: 0,
+            host_index: 0,
+            name: "web-01".into(),
         });
         assert!(state.cancel_delete());
         assert!(state.pending_delete.is_none());

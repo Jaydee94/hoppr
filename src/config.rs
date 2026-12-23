@@ -4,9 +4,12 @@
 //! the file in a central git repository (see [`crate::sync`]). The same struct is
 //! also used by the in-app settings editor.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
@@ -80,10 +83,12 @@ impl ConnectCommand {
         }
     }
 
+    /// The template's args. A template without any behaves like the
+    /// shorthand, because running the bare program would drop the host.
     pub fn args(&self) -> Option<&[String]> {
         match self {
-            Self::Program(_) => None,
-            Self::Template { args, .. } => Some(args),
+            Self::Template { args, .. } if !args.is_empty() => Some(args),
+            _ => None,
         }
     }
 }
@@ -106,7 +111,7 @@ pub struct SyncConfig {
     pub auto_push: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Category {
     pub name: String,
@@ -127,6 +132,23 @@ pub struct Host {
     pub command: Option<ConnectCommand>,
 }
 
+/// The file `path` points to, following symlinks. Unlike `canonicalize` this
+/// also works while the last link's target does not exist yet.
+fn link_target(path: &Path) -> Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(next) = fs::read_link(&target) else {
+            return Ok(target);
+        };
+        target = match target.parent() {
+            Some(parent) => parent.join(next),
+            None => next,
+        };
+    }
+    bail!("too many levels of symlinks: {}", path.display())
+}
+
 impl Config {
     pub fn load_or_default(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -140,13 +162,10 @@ impl Config {
     }
 
     /// Written owner-only: the file can hold a `sync.repo` URL with an
-    /// embedded token.
+    /// embedded token. A symlinked config (dotfiles repo) is written through
+    /// the link instead of being replaced by a regular file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        storage::save_yaml(path, self, "config", Access::OwnerOnly)
-    }
-
-    pub fn sync_enabled(&self) -> bool {
-        self.sync.as_ref().and_then(|s| s.repo.as_deref()).is_some()
+        storage::save_yaml(&link_target(path)?, self, "config", Access::OwnerOnly)
     }
 
     /// Replace the in-memory host inventory (categories + hosts) with the one
@@ -169,7 +188,7 @@ impl Config {
 /// the central git repo so a team can publish a common set of VMs and
 /// categories. Unknown fields are tolerated so a repo that still holds a full
 /// `Config` snapshot keeps loading (we just pick out `categories`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Inventory {
     pub categories: Vec<Category>,
@@ -180,9 +199,89 @@ impl Inventory {
         storage::load_yaml(path.as_ref(), "inventory")
     }
 
+    pub fn parse(yaml: &str) -> Result<Self> {
+        storage::parse_yaml(yaml).context("invalid YAML in the committed inventory")
+    }
+
     pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         storage::save_yaml(path.as_ref(), self, "inventory", Access::Inherit)
     }
+
+    /// Three-way merge: what changed from `base` to `ours` applied on top of
+    /// `theirs`. Entries are matched by name, so a rename counts as one
+    /// removal and one addition. Fails when both sides changed the same
+    /// host differently.
+    pub fn merge(base: &Self, ours: &Self, theirs: &Self) -> Result<Self> {
+        let categories = merge_by_name(
+            &base.categories,
+            &ours.categories,
+            &theirs.categories,
+            |category| &category.name,
+            |base, ours, theirs| {
+                let base = base.cloned().unwrap_or_default();
+                let icon = if ours.icon == base.icon {
+                    &theirs.icon
+                } else {
+                    &ours.icon
+                };
+                Ok(Category {
+                    name: ours.name.clone(),
+                    icon: icon.clone(),
+                    hosts: merge_by_name(
+                        &base.hosts,
+                        &ours.hosts,
+                        &theirs.hosts,
+                        |host| &host.name,
+                        |_, ours, _| Err(both_changed(&ours.name)),
+                    )?,
+                })
+            },
+        )?;
+        Ok(Self { categories })
+    }
+}
+
+fn both_changed(name: &str) -> anyhow::Error {
+    anyhow!("\"{name}\" was changed both locally and in the repo")
+}
+
+/// Merge one list level of [`Inventory::merge`]. `resolve` handles an entry
+/// that exists on both sides and changed on both.
+fn merge_by_name<T: Clone + PartialEq>(
+    base: &[T],
+    ours: &[T],
+    theirs: &[T],
+    name: impl Fn(&T) -> &str,
+    resolve: impl Fn(Option<&T>, &T, &T) -> Result<T>,
+) -> Result<Vec<T>> {
+    let find = |list: &'_ [T], wanted: &str| list.iter().position(|item| name(item) == wanted);
+    for list in [base, ours, theirs] {
+        for (i, item) in list.iter().enumerate() {
+            if find(list, name(item)) != Some(i) {
+                bail!("two entries are named \"{}\"", name(item));
+            }
+        }
+    }
+
+    let only_ours = ours
+        .iter()
+        .filter(|item| find(theirs, name(item)).is_none());
+    let mut merged = Vec::new();
+    for item in theirs.iter().chain(only_ours) {
+        let name = name(item);
+        let [b, o, t] = [base, ours, theirs].map(|list| find(list, name).map(|i| &list[i]));
+        let kept = if o == b {
+            t.cloned()
+        } else if t == b || o == t {
+            o.cloned()
+        } else if let (Some(o), Some(t)) = (o, t) {
+            Some(resolve(b, o, t)?)
+        } else {
+            return Err(both_changed(name));
+        };
+        merged.extend(kept);
+    }
+    Ok(merged)
 }
 
 pub fn project_dirs() -> Option<ProjectDirs> {
@@ -205,8 +304,6 @@ pub fn default_sync_local() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -268,6 +365,47 @@ categories: []
         let cfg = Config::load_from_path(&path).expect("parse yaml");
         assert_eq!(cfg.defaults.command.program(), "mosh");
         assert_eq!(cfg.defaults.command.args().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlink() {
+        let tmp = TempDir::new().expect("tempdir");
+        let real = tmp.path().join("dotfiles.yaml");
+        let link = tmp.path().join("config.yaml");
+        fs::write(&real, "").expect("write");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let mut cfg = Config::default();
+        cfg.defaults.port = 2200;
+        cfg.save(&link).expect("save");
+        assert!(link.is_symlink());
+        assert_eq!(
+            Config::load_from_path(&real).expect("load").defaults.port,
+            2200
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_the_target_of_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let link = tmp.path().join("config.yaml");
+        symlink("dotfiles/link.yaml", &link).expect("symlink");
+        fs::create_dir(tmp.path().join("dotfiles")).expect("mkdir");
+        symlink("real.yaml", tmp.path().join("dotfiles/link.yaml")).expect("symlink");
+
+        Config::default().save(&link).expect("save");
+        assert!(link.is_symlink());
+        assert!(tmp.path().join("dotfiles/link.yaml").is_symlink());
+        assert!(tmp.path().join("dotfiles/real.yaml").is_file());
+
+        let cycle = tmp.path().join("cycle.yaml");
+        symlink("cycle.yaml", &cycle).expect("symlink");
+        Config::default().save(&cycle).expect_err("no target");
+        assert!(cycle.is_symlink());
     }
 
     #[test]
@@ -335,6 +473,59 @@ categories:
         assert_eq!(cfg.defaults.port, 2222);
         assert_eq!(cfg.defaults.command.program(), "mosh");
         assert!(cfg.sync.as_ref().and_then(|s| s.repo.as_deref()).is_some());
+    }
+
+    fn inventory(categories: &[(&str, &[(&str, &str)])]) -> Inventory {
+        Inventory {
+            categories: categories
+                .iter()
+                .map(|(name, hosts)| Category {
+                    name: (*name).into(),
+                    icon: None,
+                    hosts: hosts
+                        .iter()
+                        .map(|(name, ip)| Host {
+                            name: (*name).into(),
+                            ip: (*ip).into(),
+                            ..Host::default()
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn merge_combines_independent_changes() {
+        let base = inventory(&[("prod", &[("a", "1"), ("b", "2"), ("c", "3")])]);
+        let ours = inventory(&[("prod", &[("a", "9"), ("b", "2"), ("ours", "4")])]);
+        let theirs = inventory(&[
+            ("prod", &[("a", "1"), ("c", "3"), ("theirs", "5")]),
+            ("lab", &[]),
+        ]);
+        assert_eq!(
+            Inventory::merge(&base, &ours, &theirs).expect("no conflict"),
+            inventory(&[
+                ("prod", &[("a", "9"), ("theirs", "5"), ("ours", "4")]),
+                ("lab", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn merge_refuses_conflicting_changes() {
+        let base = inventory(&[("prod", &[("a", "1")])]);
+        let ours = inventory(&[("prod", &[("a", "2")])]);
+        for theirs in [
+            inventory(&[("prod", &[("a", "3")])]),
+            inventory(&[("prod", &[])]),
+            inventory(&[]),
+        ] {
+            assert!(Inventory::merge(&base, &ours, &theirs).is_err());
+            assert!(Inventory::merge(&base, &theirs, &ours).is_err());
+        }
+        let twice = inventory(&[("prod", &[("a", "1"), ("a", "2")])]);
+        assert!(Inventory::merge(&base, &twice, &ours).is_err());
     }
 
     #[test]

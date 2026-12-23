@@ -226,6 +226,18 @@ mod tests {
     }
 
     #[test]
+    fn template_without_args_still_passes_the_host() {
+        let cfg = make_config(ConnectCommand::Template {
+            program: "mosh".into(),
+            args: vec![],
+        });
+        let mut h = host();
+        h.port = None;
+        let cmd = build_command(&cfg, &h);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["10.0.0.1"]);
+    }
+
+    #[test]
     fn ssh_omits_user_prefix_when_no_user_configured() {
         let cfg = make_config(ConnectCommand::default());
         let mut h = host();
