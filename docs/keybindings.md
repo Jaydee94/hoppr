@@ -54,7 +54,9 @@ everything. `Ctrl+A` widens the same matching across all categories at once.
 
 Open with `e`. Esc returns to the previous screen.
 
-If the editor has unsaved changes when you press `Esc` on the settings menu, hoppr shows an **unsaved changes prompt** instead of silently writing the config. Choose `[s]` to save and exit, `[d]` to discard your edits (reloads the file from disk), or `[c]` (or `Esc`) to cancel and stay in the editor.
+If the config cannot be written, the reason is shown and the editor stays open with your edits.
+
+If the editor has unsaved changes when you press `Esc` on the settings menu, hoppr shows an **unsaved changes prompt** instead of silently writing the config. Choose `[s]` to save and exit, `[d]` to discard your edits (back to what was last loaded or saved), or `[c]` (or `Esc`) to cancel and stay in the editor.
 
 | key                  | action                                                      |
 | -------------------- | ----------------------------------------------------------- |
@@ -108,7 +110,7 @@ Text inputs — the add / edit forms, connection defaults, the sync form, the li
 | `Enter` on a text field  | Apply the form (auto-clones the repo if missing locally)               |
 | `Enter` on a toggle      | Flip the boolean                                                       |
 | `[Test]`                 | Read-only probe — `ls-remote` against the URL currently in the form    |
-| `[Pull now]`             | Apply the form, then clone or fast-forward pull (no local write)       |
+| `[Pull now]`             | Apply the form, then clone or pull (`config.yaml` is not written)      |
 | `[Save & push]`          | Apply the form, write the local config to disk, push if `auto_push`    |
 | `Ctrl+S`                 | Same as the `[Save & push]` button, from any field                     |
 | `Esc`                    | Apply the form if it was edited (no clone, no pull), back to the menu  |

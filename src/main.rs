@@ -40,7 +40,7 @@ use app::{App, Focus, Mode};
 use cli::{
     Cli, Command as CliCommand, ConfigCmd, ConnectArgs, HistoryArgs, ListArgs, ListFormat, SyncCmd,
 };
-use config::{Category, Config, Host, Inventory, default_config_path};
+use config::{Category, Config, Host, default_config_path};
 use editor::EditorView;
 use favorites::FavoritesStore;
 use history::{HistoryEntry, HistoryStore, default_history_path};
@@ -50,6 +50,7 @@ use terminal::TerminalLauncher;
 
 fn main() -> Result<()> {
     let mut cli = Cli::parse_cli();
+    sync::limit_network_waits();
     let command = cli.command.take();
     let config_path = cli
         .config_path()
@@ -64,12 +65,12 @@ fn main() -> Result<()> {
         Some(CliCommand::Config(sub)) => run_config_cmd(&sub, &config_path),
         Some(CliCommand::Sync(sub)) => run_sync_cmd(sub, &config_path),
         Some(CliCommand::List(args)) => {
-            let (cfg, _) = load_with_sync(&cli, &config_path)?;
-            run_list(&args, &cfg)
+            let loaded = load_with_sync(&cli, &config_path)?;
+            run_list(&args, &loaded.config)
         }
         Some(CliCommand::Connect(args)) => {
-            let (cfg, _) = load_with_sync(&cli, &config_path)?;
-            let code = run_connect(args, &cfg, &default_history_path())?;
+            let loaded = load_with_sync(&cli, &config_path)?;
+            let code = run_connect(args, &loaded.config, &default_history_path())?;
             if code != 0 {
                 process::exit(code);
             }
@@ -80,68 +81,82 @@ fn main() -> Result<()> {
             run_history(&args, &history)
         }
         Some(CliCommand::Tui) | None => {
-            let (cfg, status) = load_with_sync(&cli, &config_path)?;
-            run_tui(cfg, config_path, status)
+            let loaded = load_with_sync(&cli, &config_path)?;
+            run_tui(loaded, config_path)
         }
     }
 }
 
-fn load_with_sync(cli: &Cli, config_path: &Path) -> Result<(Config, SyncStatus)> {
-    let mut config = Config::load_or_default(config_path)?;
-    let mut status = if config.sync_enabled() {
-        SyncStatus::UpToDate
-    } else {
-        SyncStatus::Disabled
+/// A loaded config plus what the TUI needs to know about its sync state.
+struct Loaded {
+    config: Config,
+    status: SyncStatus,
+    /// See [`App::inventory_source`].
+    inventory_source: Option<PathBuf>,
+}
+
+fn load_with_sync(cli: &Cli, config_path: &Path) -> Result<Loaded> {
+    let mut loaded = Loaded {
+        config: Config::load_or_default(config_path)?,
+        status: SyncStatus::Disabled,
+        inventory_source: None,
+    };
+    let Some(mut ctx) = loaded.config.sync.as_ref().and_then(SyncContext::from) else {
+        return Ok(loaded);
     };
 
-    let want_sync = !cli.no_sync && (cli.sync || config.sync_enabled());
-    if want_sync
-        && let Some(sync_cfg) = config.sync.as_ref()
-        && let Some(ctx) = SyncContext::from(sync_cfg)
-    {
-        match sync::ensure_repo(&ctx) {
-            Ok(s) => {
-                status = s;
-                let tracked = ctx.tracked_path();
-                if tracked.exists() {
-                    match Inventory::load_from_path(&tracked) {
-                        Ok(inv) => config.apply_inventory(inv),
-                        Err(err) => {
-                            eprintln!("hoppr: shared inventory unreadable — {err:#}");
-                            status = SyncStatus::Failed;
-                        }
-                    }
+    loaded.status = SyncStatus::Skipped;
+    if !cli.no_sync {
+        ctx.auto_pull |= cli.sync;
+        loaded.status = sync::ensure_repo(&ctx).unwrap_or_else(|err| {
+            eprintln!("hoppr: sync failed — {err:#}");
+            SyncStatus::Failed
+        });
+    }
+    // Also after a failed or skipped pull: the clone holds the inventory as
+    // last seen, including edits that were not pushed yet.
+    if sync::local_repo_ready(&ctx) {
+        match sync::load_inventory(&ctx) {
+            Ok(inventory) => {
+                if let Some(inventory) = inventory {
+                    loaded.config.apply_inventory(inventory);
                 }
+                loaded.inventory_source = Some(ctx.tracked_path());
             }
             Err(err) => {
-                eprintln!("hoppr: sync failed — {err:#}");
-                status = SyncStatus::Failed;
+                eprintln!("hoppr: shared inventory unreadable — {err:#}");
+                loaded.status = SyncStatus::Failed;
             }
         }
     }
-    Ok((config, status))
+    Ok(loaded)
 }
 
-fn run_tui(config: Config, config_path: PathBuf, status: SyncStatus) -> Result<()> {
+fn run_tui(loaded: Loaded, config_path: PathBuf) -> Result<()> {
     let history = HistoryStore::load(&default_history_path());
     let favorites = FavoritesStore::load(&favorites::default_favorites_path());
-    let terminal_launcher = TerminalLauncher::detect(config.defaults.terminal_command.as_deref());
+    let terminal_launcher =
+        TerminalLauncher::detect(loaded.config.defaults.terminal_command.as_deref());
     let mut app = App::new(
-        config,
+        loaded.config,
         config_path,
-        status,
+        loaded.status,
         history,
         favorites,
         terminal_launcher,
     );
+    app.inventory_source = loaded.inventory_source;
     // Stamp the freshness chip if we actually contacted the remote, and
     // probe the local clone so the "unpushed" indicator is accurate from
     // the first frame.
+    let dirty = sync::probe_dirty(app.config.sync.as_ref());
     if matches!(
         app.sync_status,
         SyncStatus::UpToDate | SyncStatus::Pulled | SyncStatus::PulledWithChanges
     ) {
-        app.record_sync(sync::probe_dirty(app.config.sync.as_ref()));
+        app.record_sync(dirty);
+    } else {
+        app.sync_dirty = dirty;
     }
 
     let mut terminal = setup_terminal()?;
@@ -558,19 +573,25 @@ fn run_sync_cmd(cmd: SyncCmd, config_path: &Path) -> Result<()> {
             config_path.display()
         )
     })?;
-    let ctx = SyncContext::from(sync_cfg).ok_or_else(|| anyhow!("sync.repo is missing"))?;
+    let mut ctx = SyncContext::from(sync_cfg).ok_or_else(|| anyhow!("sync.repo is missing"))?;
 
     match cmd {
         SyncCmd::Pull => {
+            ctx.auto_pull = true;
             let status = sync::ensure_repo(&ctx)?;
             println!("pull: {}", status.label());
         }
         SyncCmd::Push { message } => {
-            cfg.to_inventory()
-                .save_to_path(ctx.tracked_path())
-                .context("write inventory into tracked path")?;
-            sync::commit_and_push(&ctx, &message)?;
+            let local = cfg.to_inventory();
+            sync::push_inventory(&ctx, &local, &message)?;
             println!("{}", push_summary(&ctx));
+            if !local.categories.is_empty() && sync::load_inventory(&ctx)? != Some(local) {
+                eprintln!(
+                    "hoppr: the categories in {} are not shared, only those in {} are",
+                    config_path.display(),
+                    ctx.tracked_path().display()
+                );
+            }
         }
         SyncCmd::Status => {
             let branch = sync::current_branch(&ctx).unwrap_or_else(|_| "?".into());

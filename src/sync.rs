@@ -1,12 +1,10 @@
 //! Central git-repo sync for hoppr's config file.
 //!
-//! Workflow:
-//!   * On startup, if `sync.repo` is configured, hoppr ensures a local clone of
-//!     that repo exists at `sync.local`. With `auto_pull = true` (the default
-//!     when sync is enabled) it fast-forward-pulls the configured branch.
-//!   * The active config file is symlinked from the clone if it isn't already
-//!     present locally; otherwise it is copied. Hand-edits to the local file
-//!     are pushed via `hoppr sync push` (or `auto_push: true`).
+//! While sync is configured, the tracked file in the local clone is the
+//! shared inventory: hoppr reads the categories from it and the editor saves
+//! them to it. An edit stays an uncommitted change in the clone until it is
+//! pushed; a pull moves the clone to the remote tip and merges the edit back
+//! on top. The categories in the local config file are not used meanwhile.
 //!
 //! libgit2 is used (via the `git2` crate, vendored libgit2 + openssl) so we
 //! don't depend on the system `git` binary at runtime.
@@ -19,11 +17,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use git2::{
-    AnnotatedCommit, Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature,
-};
+use git2::{Commit, Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
 
-use crate::config::{SyncConfig, default_sync_local};
+use crate::config::{Inventory, SyncConfig, default_sync_local};
 
 #[derive(Debug, Clone)]
 pub struct SyncContext {
@@ -107,7 +103,15 @@ pub fn redact_url(url: &str) -> String {
 }
 
 fn expand_path(input: &str) -> PathBuf {
-    PathBuf::from(shellexpand::tilde(input).into_owned())
+    if let Some(rest) = input.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with(std::path::is_separator))
+        && let Some(dirs) = directories::UserDirs::new()
+    {
+        return dirs
+            .home_dir()
+            .join(rest.trim_start_matches(std::path::is_separator));
+    }
+    PathBuf::from(input)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +242,19 @@ impl SyncStatus {
     }
 }
 
+/// Bound how long libgit2 waits for a git server. Without this an unreachable
+/// server blocks every start until the OS gives up, or forever.
+pub fn limit_network_waits() {
+    const CONNECT_MS: i32 = 5_000;
+    const RESPONSE_MS: i32 = 10_000;
+    // SAFETY: called once from `main` before any other libgit2 use and
+    // before any thread exists, as both functions require.
+    unsafe {
+        let _ = git2::opts::set_server_connect_timeout_in_milliseconds(CONNECT_MS);
+        let _ = git2::opts::set_server_timeout_in_milliseconds(RESPONSE_MS);
+    }
+}
+
 /// Probe the configured remote without writing anything to disk.
 ///
 /// Uses libgit2's `ls_remote` against an in-memory remote so the same
@@ -363,7 +380,60 @@ fn dir_holds_only_git_traces(path: &Path) -> bool {
 /// Surfaced so callers don't have to import `git2` just to gate on
 /// "is the local clone usable".
 pub fn local_repo_ready(ctx: &SyncContext) -> bool {
-    ctx.local_clone.exists() && Repository::open(&ctx.local_clone).is_ok()
+    open_clone(ctx).is_ok()
+}
+
+/// Open the local clone, provided it belongs to the configured repo and
+/// branch. A clone left over from other settings would otherwise be read
+/// from, and pushed to, in place of the configured one.
+fn open_clone(ctx: &SyncContext) -> Result<Repository> {
+    let repo = Repository::open(&ctx.local_clone)
+        .with_context(|| format!("failed to open repo: {}", ctx.local_clone.display()))?;
+    let origin = repo
+        .find_remote("origin")
+        .context("missing origin remote")?
+        .url()
+        .unwrap_or_default()
+        .to_string();
+    if redact_url(&origin) != ctx.safe_url() {
+        return Err(anyhow!(
+            "{} is a clone of {}, not of {}. Remove it (unpushed edits are lost) or point \
+             sync.local at a different path.",
+            ctx.local_clone.display(),
+            redact_url(&origin),
+            ctx.safe_url()
+        ));
+    }
+    if origin != ctx.repo_url {
+        repo.remote_set_url("origin", &ctx.repo_url)
+            .context("failed to update the credentials of origin")?;
+    }
+    let head = repo
+        .find_reference("HEAD")
+        .context("HEAD missing")?
+        .symbolic_target()
+        .ok()
+        .flatten()
+        .map(str::to_string);
+    if head.as_deref() != Some(format!("refs/heads/{}", ctx.branch).as_str()) {
+        return Err(anyhow!(
+            "{} is not on branch {}. Remove it (unpushed edits are lost) or point sync.local \
+             at a different path.",
+            ctx.local_clone.display(),
+            ctx.branch
+        ));
+    }
+    Ok(repo)
+}
+
+/// Read the shared inventory from the clone; `None` when the repo does not
+/// contain the tracked file yet.
+pub fn load_inventory(ctx: &SyncContext) -> Result<Option<Inventory>> {
+    let tracked = ctx.tracked_path();
+    if !tracked.exists() {
+        return Ok(None);
+    }
+    Inventory::load_from_path(&tracked).map(Some)
 }
 
 /// Cheap (local-only) probe of the synced clone. Returns `None` when sync
@@ -377,11 +447,10 @@ pub fn probe_dirty(sync: Option<&SyncConfig>) -> Option<bool> {
     has_uncommitted_changes(&ctx).ok()
 }
 
-/// Fast-forward pull. Returns whether the working copy moved.
-pub fn pull(ctx: &SyncContext) -> Result<SyncStatus> {
-    let repo = Repository::open(&ctx.local_clone)
-        .with_context(|| format!("failed to open repo: {}", ctx.local_clone.display()))?;
-
+/// Move the clone to the remote tip, keeping edits of the tracked file that
+/// were not pushed yet as uncommitted changes on top of it.
+fn pull(ctx: &SyncContext) -> Result<SyncStatus> {
+    let repo = open_clone(ctx)?;
     {
         let mut remote = repo
             .find_remote("origin")
@@ -396,37 +465,134 @@ pub fn pull(ctx: &SyncContext) -> Result<SyncStatus> {
         remote.disconnect().ok();
     }
 
-    let fetch_head = repo
+    let theirs = repo
         .find_reference("FETCH_HEAD")
-        .context("FETCH_HEAD missing")?;
-    let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
-    let analysis = repo.merge_analysis(&[&fetch_commit])?;
-
-    if analysis.0.is_up_to_date() {
+        .context("FETCH_HEAD missing")?
+        .peel_to_commit()?;
+    let head = repo.head()?.peel_to_commit()?;
+    let base_id = repo
+        .merge_base(head.id(), theirs.id())
+        .with_context(|| format!("no common history with {}", ctx.safe_url()))?;
+    if base_id == theirs.id() {
         return Ok(SyncStatus::UpToDate);
     }
-
-    if analysis.0.is_fast_forward() {
-        fast_forward(&repo, &ctx.branch, &fetch_commit)?;
-        return Ok(SyncStatus::PulledWithChanges);
+    let base = repo.find_commit(base_id)?;
+    if !only_tracked_file_differs(&repo, &base, &head, &ctx.file_in_repo)? {
+        return Err(anyhow!(
+            "branch {} has local commits that are not in the repo, resolve manually in {}",
+            ctx.branch,
+            ctx.local_clone.display()
+        ));
     }
 
-    Err(anyhow!(
-        "non fast-forward pull required for branch {} — resolve manually",
-        ctx.branch
-    ))
+    let merged = merge_unpushed_edits(&repo, ctx, &base, &theirs).with_context(|| {
+        format!(
+            "cannot combine unpushed edits in {} with the repo, resolve manually",
+            ctx.tracked_path().display()
+        )
+    })?;
+    move_to(&repo, ctx, &theirs, merged.as_ref())?;
+    Ok(SyncStatus::PulledWithChanges)
 }
 
-fn fast_forward(repo: &Repository, branch: &str, fetch_commit: &AnnotatedCommit<'_>) -> Result<()> {
-    let refname = format!("refs/heads/{branch}");
-    let mut reference = repo
-        .find_reference(&refname)
-        .with_context(|| format!("local branch missing: {branch}"))?;
+/// Whether the commits from `base` to `head` are ones hoppr made itself.
+fn only_tracked_file_differs(
+    repo: &Repository,
+    base: &Commit<'_>,
+    head: &Commit<'_>,
+    tracked: &str,
+) -> Result<bool> {
+    let diff = repo.diff_tree_to_tree(Some(&base.tree()?), Some(&head.tree()?), None)?;
+    Ok(diff
+        .deltas()
+        .all(|delta| delta.new_file().path() == Some(Path::new(tracked))))
+}
 
-    reference.set_target(fetch_commit.id(), "hoppr fast-forward")?;
-    repo.set_head(&refname)?;
-    repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))?;
+/// The tracked file as it should look on top of `theirs`, or `None` when
+/// there is no local edit to carry over.
+fn merge_unpushed_edits(
+    repo: &Repository,
+    ctx: &SyncContext,
+    base: &Commit<'_>,
+    theirs: &Commit<'_>,
+) -> Result<Option<Inventory>> {
+    let Some(ours) = load_inventory(ctx)? else {
+        return Ok(None);
+    };
+    let committed = |commit: &Commit<'_>| -> Result<Inventory> {
+        match commit.tree()?.get_path(Path::new(&ctx.file_in_repo)) {
+            Ok(entry) => {
+                let blob = entry.to_object(repo)?.peel_to_blob()?;
+                Inventory::parse(std::str::from_utf8(blob.content())?)
+            }
+            Err(_) => Ok(Inventory::default()),
+        }
+    };
+    let base = committed(base)?;
+    if ours == base {
+        return Ok(None);
+    }
+    Inventory::merge(&base, &ours, &committed(theirs)?).map(Some)
+}
+
+/// Check out `target` and write `merged` over its tracked file. The previous
+/// file is moved aside first and only removed once everything is in place,
+/// so an unpushed edit is never without a copy on disk.
+fn move_to(
+    repo: &Repository,
+    ctx: &SyncContext,
+    target: &Commit<'_>,
+    merged: Option<&Inventory>,
+) -> Result<()> {
+    let tracked = ctx.tracked_path();
+    let mut aside = tracked.clone();
+    aside.as_mut_os_string().push(".unpushed");
+    let had_file = tracked.exists();
+    if had_file {
+        fs::rename(&tracked, &aside)
+            .with_context(|| format!("failed to move aside {}", tracked.display()))?;
+    }
+
+    // Safe mode: edits to other files in the clone make the pull fail
+    // instead of being overwritten.
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe().recreate_missing(true);
+    let moved = repo
+        .checkout_tree(target.as_object(), Some(&mut checkout))
+        .context("the clone has other local changes that the pull would overwrite");
+    if let Err(err) = moved {
+        if had_file {
+            fs::rename(&aside, &tracked)
+                .with_context(|| format!("failed to restore {}", tracked.display()))?;
+        }
+        return Err(err);
+    }
+    let refname = format!("refs/heads/{}", ctx.branch);
+    repo.reference(&refname, target.id(), true, "hoppr pull")?;
+
+    if let Some(merged) = merged {
+        merged.save_to_path(&tracked)?;
+    }
+    if had_file {
+        fs::remove_file(&aside).with_context(|| format!("failed to remove {}", aside.display()))?;
+    }
     Ok(())
+}
+
+/// Publish the inventory in the clone. The clone is created or brought up to
+/// date first, so edits others pushed meanwhile are kept. `local` seeds the
+/// tracked file when the repo has none; an existing one is never replaced
+/// by it.
+pub fn push_inventory(ctx: &SyncContext, local: &Inventory, message: &str) -> Result<()> {
+    let ctx = SyncContext {
+        auto_pull: true,
+        ..ctx.clone()
+    };
+    ensure_repo(&ctx)?;
+    if !ctx.tracked_path().exists() {
+        local.save_to_path(ctx.tracked_path())?;
+    }
+    commit_and_push(&ctx, message)
 }
 
 /// Stage, commit and push the tracked config file.
@@ -440,9 +606,11 @@ fn fast_forward(repo: &Repository, branch: &str, fetch_commit: &AnnotatedCommit<
 ///   update. We install a `push_update_reference` callback to capture
 ///   per-ref status and turn rejections into hard errors so callers
 ///   (and the user's status bar) see the real result.
-pub fn commit_and_push(ctx: &SyncContext, message: &str) -> Result<()> {
-    let repo = Repository::open(&ctx.local_clone)
-        .with_context(|| format!("failed to open repo: {}", ctx.local_clone.display()))?;
+///
+/// A failed push takes the new commit back, so the edit is an uncommitted
+/// change again and the next pull can merge it.
+fn commit_and_push(ctx: &SyncContext, message: &str) -> Result<()> {
+    let repo = open_clone(ctx)?;
 
     let tracked = Path::new(&ctx.file_in_repo);
     let mut index = repo.index()?;
@@ -464,7 +632,7 @@ pub fn commit_and_push(ctx: &SyncContext, message: &str) -> Result<()> {
 
     if needs_commit {
         let signature = make_signature(&repo)?;
-        let parents: Vec<&git2::Commit> = parent_commit.iter().collect();
+        let parents: Vec<&Commit> = parent_commit.iter().collect();
         repo.commit(
             Some("HEAD"),
             &signature,
@@ -475,6 +643,18 @@ pub fn commit_and_push(ctx: &SyncContext, message: &str) -> Result<()> {
         )?;
     }
 
+    let pushed = push_branch(&repo, ctx);
+    if pushed.is_err()
+        && needs_commit
+        && let Some(parent) = &parent_commit
+    {
+        repo.reset(parent.as_object(), git2::ResetType::Mixed, None)
+            .context("failed to take back the unpushed commit")?;
+    }
+    pushed
+}
+
+fn push_branch(repo: &Repository, ctx: &SyncContext) -> Result<()> {
     let mut remote = repo
         .find_remote("origin")
         .context("missing origin remote")?;
@@ -834,6 +1014,256 @@ mod tests {
     fn private_key_files_is_empty_without_an_ssh_dir() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         assert!(private_key_files(&tmp.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn expand_path_resolves_only_the_own_home() {
+        let home = directories::UserDirs::new().expect("home");
+        assert_eq!(expand_path("~"), home.home_dir());
+        assert_eq!(expand_path("~/a/b"), home.home_dir().join("a/b"));
+        assert_eq!(expand_path("~bob/a"), PathBuf::from("~bob/a"));
+        assert_eq!(expand_path("/srv/~/a"), PathBuf::from("/srv/~/a"));
+    }
+
+    /// A bare repo holding `config.yaml` with hosts a and b, plus one clone
+    /// per simulated user.
+    struct Team {
+        dir: tempfile::TempDir,
+    }
+
+    fn hosts(names: &[&str]) -> Inventory {
+        Inventory {
+            categories: vec![crate::config::Category {
+                name: "team".into(),
+                icon: None,
+                hosts: names
+                    .iter()
+                    .map(|name| crate::config::Host {
+                        name: (*name).into(),
+                        ip: "10.0.0.1".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    impl Team {
+        fn new() -> Self {
+            let team = Self {
+                dir: tempfile::TempDir::new().expect("tempdir"),
+            };
+            team.add_repo("remote.git");
+            team
+        }
+
+        fn add_repo(&self, name: &str) {
+            let repo = Repository::init_bare(self.dir.path().join(name)).expect("init");
+            let yaml = yaml_serde::to_string(&hosts(&["a", "b"])).expect("yaml");
+            let mut tree = repo.treebuilder(None).expect("treebuilder");
+            let blob = repo.blob(yaml.as_bytes()).expect("blob");
+            tree.insert("config.yaml", blob, 0o100_644).expect("insert");
+            let readme = repo.blob(b"hello").expect("blob");
+            tree.insert("README.md", readme, 0o100_644).expect("insert");
+            let tree = repo.find_tree(tree.write().expect("tree")).expect("tree");
+            let sig = Signature::now("t", "t@example.com").expect("signature");
+            repo.commit(Some("refs/heads/main"), &sig, &sig, "init", &tree, &[])
+                .expect("commit");
+        }
+
+        fn user(&self, name: &str) -> SyncContext {
+            SyncContext {
+                repo_url: self.dir.path().join("remote.git").to_string_lossy().into(),
+                branch: "main".into(),
+                file_in_repo: "config.yaml".into(),
+                local_clone: self.dir.path().join(name),
+                auto_pull: true,
+            }
+        }
+
+        fn published(&self, repo: &str) -> Inventory {
+            let repo = Repository::open(self.dir.path().join(repo)).expect("open");
+            let object = repo.revparse_single("main:config.yaml").expect("file");
+            let blob = object.peel_to_blob().expect("blob");
+            Inventory::parse(std::str::from_utf8(blob.content()).expect("utf8")).expect("yaml")
+        }
+    }
+
+    fn edit(ctx: &SyncContext, names: &[&str]) {
+        hosts(names)
+            .save_to_path(ctx.tracked_path())
+            .expect("save edit");
+    }
+
+    fn read(ctx: &SyncContext) -> Inventory {
+        load_inventory(ctx).expect("readable").expect("present")
+    }
+
+    #[test]
+    fn a_first_push_keeps_the_published_inventory() {
+        let team = Team::new();
+        let ctx = team.user("new");
+        push_inventory(&ctx, &Inventory::default(), "push").expect("push");
+        assert_eq!(team.published("remote.git"), hosts(&["a", "b"]));
+        assert_eq!(read(&ctx), hosts(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_push_seeds_a_repo_without_the_tracked_file() {
+        let team = Team::new();
+        let mut ctx = team.user("new");
+        ctx.file_in_repo = "lab.yaml".into();
+        push_inventory(&ctx, &hosts(&["mine"]), "push").expect("push");
+
+        let mut other = team.user("other");
+        other.file_in_repo = "lab.yaml".into();
+        ensure_repo(&other).expect("clone");
+        assert_eq!(read(&other), hosts(&["mine"]));
+    }
+
+    #[test]
+    fn concurrent_edits_are_merged_on_push() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        edit(&ann, &["a", "b", "ann"]);
+        edit(&bob, &["b", "bob"]);
+        assert_eq!(probe(&bob), Some(true));
+
+        push_inventory(&ann, &Inventory::default(), "push").expect("push");
+        push_inventory(&bob, &Inventory::default(), "push").expect("push");
+        assert_eq!(team.published("remote.git"), hosts(&["b", "ann", "bob"]));
+        assert_eq!(probe(&bob), Some(false));
+        assert_eq!(
+            ensure_repo(&ann).expect("pull"),
+            SyncStatus::PulledWithChanges
+        );
+        assert_eq!(read(&ann), hosts(&["b", "ann", "bob"]));
+    }
+
+    fn probe(ctx: &SyncContext) -> Option<bool> {
+        has_uncommitted_changes(ctx).ok()
+    }
+
+    #[test]
+    fn a_pull_keeps_an_unpushed_edit() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        edit(&ann, &["a", "b", "ann"]);
+        push_inventory(&ann, &Inventory::default(), "push").expect("push");
+
+        edit(&bob, &["a", "b", "bob"]);
+        ensure_repo(&bob).expect("pull");
+        assert_eq!(read(&bob), hosts(&["a", "b", "ann", "bob"]));
+        assert_eq!(probe(&bob), Some(true));
+        assert_eq!(ensure_repo(&bob).expect("pull"), SyncStatus::UpToDate);
+    }
+
+    #[test]
+    fn a_conflicting_pull_changes_nothing() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        edit(&ann, &["b"]);
+        push_inventory(&ann, &Inventory::default(), "push").expect("push");
+
+        let mut changed = hosts(&["a", "b"]);
+        changed.categories[0].hosts[0].ip = "10.9.9.9".into();
+        changed.save_to_path(bob.tracked_path()).expect("save");
+        let err = push_inventory(&bob, &Inventory::default(), "push").expect_err("conflict");
+        assert!(format!("{err:#}").contains("\"a\" was changed"), "{err:#}");
+        assert_eq!(read(&bob), changed);
+        assert_eq!(team.published("remote.git"), hosts(&["b"]));
+    }
+
+    #[test]
+    fn a_pull_does_not_overwrite_other_edited_files() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        let mut readme = ann.clone();
+        readme.file_in_repo = "README.md".into();
+        fs::write(readme.tracked_path(), "categories: []").expect("write");
+        commit_and_push(&readme, "docs").expect("push");
+
+        fs::write(bob.local_clone.join("README.md"), "my notes").expect("write");
+        edit(&bob, &["a"]);
+        ensure_repo(&bob).expect_err("README differs");
+        assert_eq!(read(&bob), hosts(&["a"]));
+        let notes = fs::read_to_string(bob.local_clone.join("README.md")).expect("read");
+        assert_eq!(notes, "my notes");
+    }
+
+    #[test]
+    fn a_failed_push_leaves_the_edit_uncommitted() {
+        let team = Team::new();
+        let ctx = team.user("ann");
+        ensure_repo(&ctx).expect("clone");
+        edit(&ctx, &["a"]);
+        let (remote, gone) = (
+            team.dir.path().join("remote.git"),
+            team.dir.path().join("gone"),
+        );
+        fs::rename(&remote, &gone).expect("rename");
+        commit_and_push(&ctx, "push").expect_err("remote is gone");
+        assert_eq!(probe(&ctx), Some(true));
+
+        fs::rename(&gone, &remote).expect("rename");
+        push_inventory(&ctx, &Inventory::default(), "push").expect("push");
+        assert_eq!(team.published("remote.git"), hosts(&["a"]));
+    }
+
+    #[test]
+    fn a_leftover_local_commit_is_merged_with_a_moved_remote() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        edit(&bob, &["a", "b", "bob"]);
+        let repo = open_clone(&bob).expect("open");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new("config.yaml")).expect("add");
+        index.write().expect("write");
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree"))
+            .expect("tree");
+        let sig = Signature::now("t", "t@example.com").expect("signature");
+        let parent = repo.head().expect("head").peel_to_commit().expect("commit");
+        repo.commit(Some("HEAD"), &sig, &sig, "old", &tree, &[&parent])
+            .expect("commit");
+
+        edit(&ann, &["a", "b", "ann"]);
+        push_inventory(&ann, &Inventory::default(), "push").expect("push");
+        push_inventory(&bob, &Inventory::default(), "push").expect("push");
+        assert_eq!(
+            team.published("remote.git"),
+            hosts(&["a", "b", "ann", "bob"])
+        );
+    }
+
+    #[test]
+    fn a_clone_of_another_repo_or_branch_is_refused() {
+        let team = Team::new();
+        team.add_repo("other.git");
+        let ctx = team.user("ann");
+        ensure_repo(&ctx).expect("clone");
+        edit(&ctx, &["secret"]);
+
+        let mut moved = ctx.clone();
+        moved.repo_url = team.dir.path().join("other.git").to_string_lossy().into();
+        assert!(!local_repo_ready(&moved));
+        push_inventory(&moved, &Inventory::default(), "push").expect_err("wrong repo");
+        assert_eq!(team.published("remote.git"), hosts(&["a", "b"]));
+        assert_eq!(team.published("other.git"), hosts(&["a", "b"]));
+
+        let mut branch = ctx.clone();
+        branch.branch = "dev".into();
+        assert!(!local_repo_ready(&branch));
     }
 
     #[test]

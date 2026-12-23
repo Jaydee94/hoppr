@@ -39,7 +39,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_sync: bool,
 
-    /// Force a sync attempt even when disabled in the config.
+    /// Pull from the central repo even with `auto_pull: false`.
     #[arg(long, global = true, conflicts_with = "no_sync")]
     pub sync: bool,
 

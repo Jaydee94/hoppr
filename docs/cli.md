@@ -14,7 +14,7 @@ If no subcommand is given, `hoppr` launches the TUI.
 | ----------------------- | --------------- | ------------------------------------------------ |
 | `-c, --config <PATH>`   | `HOPPR_CONFIG`  | Use this config file instead of the default.     |
 | `--no-sync`             |                 | Skip the central-repo pull on this invocation.   |
-| `--sync`                |                 | Force a sync attempt even if disabled in config. |
+| `--sync`                |                 | Pull even with `auto_pull: false`.               |
 
 `--config` is accepted anywhere on the command line. The short form `-c <PATH>` is only valid **before** the subcommand, because subcommands may give `-c` their own meaning (`hoppr list -c` is `--category`); `--help` therefore lists only `--config`. Passing both `-c` and `--config` is an error. Either flag overrides `HOPPR_CONFIG`.
 
@@ -84,8 +84,8 @@ See [`docs/sync.md`](sync.md) for the full story.
 
 | subcommand               | effect                                                  |
 | ------------------------ | ------------------------------------------------------- |
-| `hoppr sync pull`        | Clone (if missing) and fast-forward pull the repo.      |
-| `hoppr sync push`        | Copy local config to tracked path, commit and push.     |
+| `hoppr sync pull`        | Clone (if missing) and pull, even with `auto_pull: false`. |
+| `hoppr sync push`        | Pull, merge unpushed host edits, commit and push.       |
 | `hoppr sync status`      | Print repo URL, branch, local clone path and dirtiness. |
 
 ### `hoppr history`

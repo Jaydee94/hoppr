@@ -20,7 +20,7 @@ src/
   storage.rs     shared YAML file persistence (tolerant load, atomic write-then-rename save)
   connect.rs     builds the std::process::Command that launches the remote shell
   terminal.rs    detects a terminal emulator and opens a connection in a new window
-  sync.rs        git2-backed central-repo clone / fast-forward / commit-and-push
+  sync.rs        git2-backed central-repo clone / pull-and-merge / commit-and-push
   history.rs     persisted list of recent connections
   favorites.rs   persisted set of starred hosts
   app.rs         TUI application state (focus, search, selection, editor handle)
@@ -114,6 +114,7 @@ Never push to a release branch directly — open a PR, get it merged into `main`
 ## Common pitfalls
 
 - Every on-disk store (config, inventory, history, favorites) is saved through `storage::save_yaml`, which stages a sibling `.tmp` file and renames it over the target. A save is atomic per file, but nothing coordinates it with a concurrent pull — don't write the tracked file from `sync.rs` mid-pull.
+- While sync is active the tracked file in the clone owns the categories, not `config.yaml`. Only write it when `App::inventory_source` names it; anything else can replace the team's inventory.
 - `git2` credential callbacks try, in order: SSH agent, `~/.ssh/id_*`, `$HOPPR_GIT_USER`/`$HOPPR_GIT_TOKEN`, then the OS git credential helper. Tests that touch sync must not depend on real credentials.
 - `yaml_serde` does not preserve comments. The central-repo workflow assumes the source-of-truth is the YAML graph, not its formatting.
 

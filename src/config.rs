@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +111,7 @@ pub struct SyncConfig {
     pub auto_push: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Category {
     pub name: String,
@@ -152,10 +152,6 @@ impl Config {
         storage::save_yaml(&target, self, "config", Access::OwnerOnly)
     }
 
-    pub fn sync_enabled(&self) -> bool {
-        self.sync.as_ref().and_then(|s| s.repo.as_deref()).is_some()
-    }
-
     /// Replace the in-memory host inventory (categories + hosts) with the one
     /// pulled from the central repo. Local `defaults` and `sync` settings are
     /// left untouched — those are per-machine.
@@ -176,7 +172,7 @@ impl Config {
 /// the central git repo so a team can publish a common set of VMs and
 /// categories. Unknown fields are tolerated so a repo that still holds a full
 /// `Config` snapshot keeps loading (we just pick out `categories`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Inventory {
     pub categories: Vec<Category>,
@@ -187,9 +183,89 @@ impl Inventory {
         storage::load_yaml(path.as_ref(), "inventory")
     }
 
+    pub fn parse(yaml: &str) -> Result<Self> {
+        storage::parse_yaml(yaml).context("invalid YAML in the committed inventory")
+    }
+
     pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         storage::save_yaml(path.as_ref(), self, "inventory", Access::Inherit)
     }
+
+    /// Three-way merge: what changed from `base` to `ours` applied on top of
+    /// `theirs`. Entries are matched by name, so a rename counts as one
+    /// removal and one addition. Fails when both sides changed the same
+    /// host differently.
+    pub fn merge(base: &Self, ours: &Self, theirs: &Self) -> Result<Self> {
+        let categories = merge_by_name(
+            &base.categories,
+            &ours.categories,
+            &theirs.categories,
+            |category| &category.name,
+            |base, ours, theirs| {
+                let base = base.cloned().unwrap_or_default();
+                let icon = if ours.icon == base.icon {
+                    &theirs.icon
+                } else {
+                    &ours.icon
+                };
+                Ok(Category {
+                    name: ours.name.clone(),
+                    icon: icon.clone(),
+                    hosts: merge_by_name(
+                        &base.hosts,
+                        &ours.hosts,
+                        &theirs.hosts,
+                        |host| &host.name,
+                        |_, ours, _| Err(both_changed(&ours.name)),
+                    )?,
+                })
+            },
+        )?;
+        Ok(Self { categories })
+    }
+}
+
+fn both_changed(name: &str) -> anyhow::Error {
+    anyhow!("\"{name}\" was changed both locally and in the repo")
+}
+
+/// Merge one list level of [`Inventory::merge`]. `resolve` handles an entry
+/// that exists on both sides and changed on both.
+fn merge_by_name<T: Clone + PartialEq>(
+    base: &[T],
+    ours: &[T],
+    theirs: &[T],
+    name: impl Fn(&T) -> &str,
+    resolve: impl Fn(Option<&T>, &T, &T) -> Result<T>,
+) -> Result<Vec<T>> {
+    let find = |list: &'_ [T], wanted: &str| list.iter().position(|item| name(item) == wanted);
+    for list in [base, ours, theirs] {
+        for (i, item) in list.iter().enumerate() {
+            if find(list, name(item)) != Some(i) {
+                bail!("two entries are named \"{}\"", name(item));
+            }
+        }
+    }
+
+    let only_ours = ours
+        .iter()
+        .filter(|item| find(theirs, name(item)).is_none());
+    let mut merged = Vec::new();
+    for item in theirs.iter().chain(only_ours) {
+        let name = name(item);
+        let [b, o, t] = [base, ours, theirs].map(|list| find(list, name).map(|i| &list[i]));
+        let kept = if o == b {
+            t.cloned()
+        } else if t == b || o == t {
+            o.cloned()
+        } else if let (Some(o), Some(t)) = (o, t) {
+            Some(resolve(b, o, t)?)
+        } else {
+            return Err(both_changed(name));
+        };
+        merged.extend(kept);
+    }
+    Ok(merged)
 }
 
 pub fn project_dirs() -> Option<ProjectDirs> {
@@ -359,6 +435,59 @@ categories:
         assert_eq!(cfg.defaults.port, 2222);
         assert_eq!(cfg.defaults.command.program(), "mosh");
         assert!(cfg.sync.as_ref().and_then(|s| s.repo.as_deref()).is_some());
+    }
+
+    fn inventory(categories: &[(&str, &[(&str, &str)])]) -> Inventory {
+        Inventory {
+            categories: categories
+                .iter()
+                .map(|(name, hosts)| Category {
+                    name: (*name).into(),
+                    icon: None,
+                    hosts: hosts
+                        .iter()
+                        .map(|(name, ip)| Host {
+                            name: (*name).into(),
+                            ip: (*ip).into(),
+                            ..Host::default()
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn merge_combines_independent_changes() {
+        let base = inventory(&[("prod", &[("a", "1"), ("b", "2"), ("c", "3")])]);
+        let ours = inventory(&[("prod", &[("a", "9"), ("b", "2"), ("ours", "4")])]);
+        let theirs = inventory(&[
+            ("prod", &[("a", "1"), ("c", "3"), ("theirs", "5")]),
+            ("lab", &[]),
+        ]);
+        assert_eq!(
+            Inventory::merge(&base, &ours, &theirs).expect("no conflict"),
+            inventory(&[
+                ("prod", &[("a", "9"), ("theirs", "5"), ("ours", "4")]),
+                ("lab", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn merge_refuses_conflicting_changes() {
+        let base = inventory(&[("prod", &[("a", "1")])]);
+        let ours = inventory(&[("prod", &[("a", "2")])]);
+        for theirs in [
+            inventory(&[("prod", &[("a", "3")])]),
+            inventory(&[("prod", &[])]),
+            inventory(&[]),
+        ] {
+            assert!(Inventory::merge(&base, &ours, &theirs).is_err());
+            assert!(Inventory::merge(&base, &theirs, &ours).is_err());
+        }
+        let twice = inventory(&[("prod", &[("a", "1"), ("a", "2")])]);
+        assert!(Inventory::merge(&base, &twice, &ours).is_err());
     }
 
     #[test]

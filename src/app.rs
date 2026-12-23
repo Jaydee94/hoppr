@@ -139,8 +139,21 @@ pub struct CategoryDisplay<'a> {
     pub is_virtual: bool,
 }
 
+/// The state "discard" goes back to: what was last loaded or saved.
+pub struct Snapshot {
+    pub config: Config,
+    pub inventory_source: Option<PathBuf>,
+}
+
 pub struct App {
     pub config: Config,
+    /// The tracked file in the sync clone that the categories in `config`
+    /// were read from. `None` while they come from the config file. Edits
+    /// may only be written to the clone when this names it: a list with
+    /// another origin would replace the team's.
+    pub inventory_source: Option<PathBuf>,
+    /// Set while the settings editor is open.
+    pub snapshot: Option<Snapshot>,
     pub config_path: PathBuf,
     pub focus: Focus,
     pub mode: Mode,
@@ -193,6 +206,8 @@ impl App {
 
         let mut app = Self {
             config,
+            inventory_source: None,
+            snapshot: None,
             config_path,
             focus: Focus::Hosts,
             mode: Mode::Browse,
@@ -578,18 +593,53 @@ impl App {
     /// Replace the categories with a pulled inventory. Legacy favorite keys
     /// are matched again, since the pull may have brought the host one of
     /// them was waiting for.
-    pub fn apply_inventory(&mut self, inventory: Inventory) {
+    ///
+    /// `source` is the file it was read from. An open editor discards back
+    /// to the pulled list if it already showed that file before.
+    pub fn apply_inventory(&mut self, inventory: Inventory, source: PathBuf) {
         self.config.apply_inventory(inventory);
+        self.inventory_source = Some(source);
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot.inventory_source == self.inventory_source
+        {
+            snapshot
+                .config
+                .categories
+                .clone_from(&self.config.categories);
+        }
         adopt_legacy_favorites(&mut self.favorites, &self.config);
     }
 
     pub fn enter_edit_mode(&mut self) {
         self.editor = Some(EditorState::from_config(&self.config));
         self.mode = Mode::Edit;
+        self.take_snapshot();
+    }
+
+    pub fn take_snapshot(&mut self) {
+        self.snapshot = Some(Snapshot {
+            config: self.config.clone(),
+            inventory_source: self.inventory_source.clone(),
+        });
+    }
+
+    /// Drop every change made since the editor was opened or last saved.
+    pub fn restore_snapshot(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.config = snapshot.config;
+            self.inventory_source = snapshot.inventory_source;
+        }
+    }
+
+    pub fn has_unsaved_categories(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.config.categories != self.config.categories)
     }
 
     pub fn exit_edit_mode(&mut self) {
         self.editor = None;
+        self.snapshot = None;
         self.mode = Mode::Browse;
         self.ensure_valid_selection();
     }
@@ -659,7 +709,7 @@ mod tests {
         );
         assert!(!app.favorites.is_favorite("eu/west", "db"));
 
-        app.apply_inventory(Inventory {
+        let inventory = Inventory {
             categories: vec![Category {
                 name: "eu/west".into(),
                 icon: None,
@@ -669,7 +719,8 @@ mod tests {
                     ..Host::default()
                 }],
             }],
-        });
+        };
+        app.apply_inventory(inventory, dir.path().join("shared.yaml"));
         assert_eq!(app.config.categories.len(), 1);
         assert!(app.favorites.is_favorite("eu/west", "db"));
     }

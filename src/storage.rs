@@ -32,12 +32,18 @@ where
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read {kind} file: {}", path.display()))?;
 
+    parse_yaml(&content).with_context(|| format!("invalid YAML in {kind} file: {}", path.display()))
+}
+
+/// Parse YAML text; blank text is `T::default()`.
+pub(crate) fn parse_yaml<T>(content: &str) -> Result<T>
+where
+    T: DeserializeOwned + Default,
+{
     if content.trim().is_empty() {
         return Ok(T::default());
     }
-
-    yaml_serde::from_str(&content)
-        .with_context(|| format!("invalid YAML in {kind} file: {}", path.display()))
+    Ok(yaml_serde::from_str(content)?)
 }
 
 /// Like [`load_yaml`] for files hoppr rewrites as a whole: a missing file is
