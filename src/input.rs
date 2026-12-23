@@ -856,36 +856,33 @@ fn migrate_renamed_entries(app: &mut App) {
     let Some(editor) = app.editor.as_mut() else {
         return;
     };
-    let mut favorites_changed = false;
-    let mut history_changed = false;
-    for rename in std::mem::take(&mut editor.pending_renames) {
-        match rename {
-            Rename::Category { from, to } => {
-                favorites_changed |= app.favorites.rename_category(&from, &to);
-                history_changed |= app.history.rename_category(&from, &to);
-            }
-            Rename::Host {
-                category,
-                from_name,
-                from_ip,
-                to_name,
-                to_ip,
-            } => {
-                if from_name != to_name {
-                    favorites_changed |= app.favorites.rename_host(&category, &from_name, &to_name);
+    let renames = std::mem::take(&mut editor.pending_renames);
+    if renames.is_empty() {
+        return;
+    }
+    app.update_stores(|favorites, history| {
+        for rename in renames {
+            match rename {
+                Rename::Category { from, to } => {
+                    favorites.rename_category(&from, &to);
+                    history.rename_category(&from, &to);
                 }
-                history_changed |=
-                    app.history
-                        .rename_host(&category, (&from_name, &from_ip), (&to_name, &to_ip));
+                Rename::Host {
+                    category,
+                    from_name,
+                    from_ip,
+                    to_name,
+                    to_ip,
+                } => {
+                    if from_name != to_name {
+                        favorites.rename_host(&category, &from_name, &to_name);
+                    }
+                    history.rename_host(&category, (&from_name, &from_ip), (&to_name, &to_ip));
+                }
             }
         }
-    }
-    if favorites_changed {
-        let _ = app.favorites.save();
-    }
-    if history_changed {
-        let _ = app.history.save();
-    }
+        favorites.save().and(history.save())
+    });
 }
 
 fn save_config(app: &mut App, redraw: &mut Redraw<'_>) -> Result<()> {

@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use ratatui::widgets::ListState;
 
 use crate::{
@@ -380,6 +381,52 @@ impl App {
             .and_then(|idx| hosts.get(idx).map(|fh| (fh.host, fh.category_name)))
     }
 
+    /// Change favorites or history on top of what other hoppr windows have
+    /// saved meanwhile, and report a failed save in the status bar.
+    ///
+    /// Either change can add, remove or reorder virtual rows, so the
+    /// selection follows the selected category and host, not their position.
+    pub fn update_stores(
+        &mut self,
+        change: impl FnOnce(&mut FavoritesStore, &mut HistoryStore) -> Result<()>,
+    ) -> bool {
+        let virtual_before = self.current_virtual_category();
+        let real_before = self
+            .categories_state
+            .selected()
+            .and_then(|idx| idx.checked_sub(self.virtual_category_count()));
+        let host_before = self
+            .selected_host_with_category()
+            .map(|(host, _)| std::ptr::from_ref(host));
+
+        let _ = self.favorites.reload();
+        let _ = self.history.reload();
+        adopt_legacy_favorites(&mut self.favorites, &self.config);
+        let result = change(&mut self.favorites, &mut self.history);
+
+        let virtual_count = self.virtual_category_count();
+        let category = match virtual_before {
+            Some(kind) => (0..virtual_count).find(|&i| self.virtual_category_at(i) == Some(kind)),
+            None => real_before.map(|idx| idx + virtual_count),
+        };
+        if let Some(category) = category {
+            self.categories_state.select(Some(category));
+        }
+        let host = self
+            .filtered_hosts()
+            .iter()
+            .position(|fh| Some(std::ptr::from_ref(fh.host)) == host_before);
+        if let Some(host) = host {
+            self.hosts_state.select(Some(host));
+        }
+        self.ensure_valid_selection();
+
+        if let Err(err) = &result {
+            self.set_status_error(format!("{err:#}"));
+        }
+        result.is_ok()
+    }
+
     // ── selection management ────────────────────────────────────────────────
 
     pub fn ensure_valid_selection(&mut self) {
@@ -693,6 +740,82 @@ mod tests {
             FavoritesStore::default(),
             TerminalLauncher::detect(None),
         )
+    }
+
+    fn app_with_two_categories(dir: &tempfile::TempDir) -> App {
+        let host = |name: &str| Host {
+            name: name.into(),
+            ip: "10.0.0.1".into(),
+            ..Host::default()
+        };
+        let category = |name: &str, hosts: Vec<Host>| Category {
+            name: name.into(),
+            icon: None,
+            hosts,
+        };
+        App::new(
+            Config {
+                categories: vec![
+                    category("home", vec![host("nas")]),
+                    category("prod", vec![host("p1"), host("p2")]),
+                ],
+                ..Config::default()
+            },
+            dir.path().join("config.yaml"),
+            SyncStatus::Disabled,
+            HistoryStore::load(&dir.path().join("history.yaml")),
+            FavoritesStore::load(&dir.path().join("favorites.yaml")),
+            TerminalLauncher::detect(None),
+        )
+    }
+
+    fn selected(app: &App) -> &str {
+        &app.selected_host_with_category().expect("selection").0.name
+    }
+
+    #[test]
+    fn store_updates_keep_the_selected_host() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut app = app_with_two_categories(&dir);
+        app.categories_state.select(Some(1));
+        app.hosts_state.select(Some(1));
+
+        assert!(app.update_stores(|favorites, _| {
+            favorites.toggle("prod", "p2");
+            favorites.save()
+        }));
+        assert_eq!(selected(&app), "p2");
+        for name in ["p1", "p2"] {
+            app.update_stores(|_, history| {
+                history.record(name, "10.0.0.1", "prod");
+                history.save()
+            });
+            assert_eq!(selected(&app), "p2");
+        }
+
+        app.categories_state.select(Some(0));
+        app.hosts_state.select(Some(1));
+        assert_eq!(selected(&app), "p1");
+        app.update_stores(|_, history| {
+            history.record("p1", "10.0.0.1", "prod");
+            history.save()
+        });
+        assert_eq!(selected(&app), "p1");
+    }
+
+    #[test]
+    fn store_updates_keep_what_another_window_saved() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut first = app_with_two_categories(&dir);
+        let mut second = app_with_two_categories(&dir);
+        for (app, host) in [(&mut first, "p1"), (&mut second, "p2")] {
+            app.update_stores(|favorites, _| {
+                favorites.toggle("prod", host);
+                favorites.save()
+            });
+        }
+        let saved = FavoritesStore::load(&dir.path().join("favorites.yaml"));
+        assert!(saved.is_favorite("prod", "p1") && saved.is_favorite("prod", "p2"));
     }
 
     #[test]

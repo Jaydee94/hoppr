@@ -29,6 +29,10 @@ Two virtual categories appear at the top of the category list when they have con
 - **🕒 Recent** — last 10 connections you made (persisted across sessions).
 - **★ Starred** — hosts you marked with `f`. Select a host and press `f` again to unstar.
 
+If a connection fails (`ssh` exits with `255`), hoppr waits for `Enter` before it returns, so the error stays readable, and the attempt is not added to Recent. A connection that drops later ends with the same code and is treated the same way.
+
+Several hoppr windows can be open at once: a star or connection is added to what the others have saved. A favorites or history file that cannot be read is kept as `favorites.yaml.bak` / `history.yaml.bak`.
+
 Both virtual categories support the normal search query and vim navigation.
 
 Stars and history entries are stored by category and host name (history also by IP). When you rename a category, rename a host or change its IP in the settings editor, they follow along as soon as the change is saved; discarding the edit leaves them untouched. Renames made by editing the YAML by hand or arriving through a sync pull are not tracked.

@@ -3,8 +3,7 @@ use std::{
     io::{self, Stdout, Write},
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -70,7 +69,7 @@ fn main() -> Result<()> {
         }
         Some(CliCommand::Connect(args)) => {
             let (cfg, _) = load_with_sync(&cli, &config_path)?;
-            let code = run_connect(args, &cfg)?;
+            let code = run_connect(args, &cfg, &default_history_path())?;
             if code != 0 {
                 process::exit(code);
             }
@@ -157,15 +156,16 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Only the disambiguate flag: with REPORT_ALL_KEYS_AS_ESCAPE_CODES a
+    // terminal reports Shift+A as an unshifted `a` and AltGr text as the bare
+    // key, so capitals, `?` and `@` could not be typed.
+    //
     // Push unconditionally — terminals that don't support the kitty keyboard
     // protocol silently ignore this sequence, so there's no downside. The
     // supports_keyboard_enhancement() query is unreliable in WSL2.
     execute!(
         stdout,
-        PushKeyboardEnhancementFlags(
-            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
-        )
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
@@ -324,14 +324,21 @@ fn toggle_favorite(app: &mut App) {
     let Some((host_name, cat_name)) = host_cat else {
         return;
     };
-    let starred = app.favorites.toggle(&cat_name, &host_name);
-    let _ = app.favorites.save();
+    let starred = !app.favorites.is_favorite(&cat_name, &host_name);
+    let saved = app.update_stores(|favorites, _| {
+        if favorites.is_favorite(&cat_name, &host_name) != starred {
+            favorites.toggle(&cat_name, &host_name);
+        }
+        favorites.save()
+    });
+    if !saved {
+        return;
+    }
     if starred {
         app.set_status_success(format!("★  {host_name} starred"));
     } else {
         app.set_status(format!("{host_name} removed from favorites"));
     }
-    app.ensure_valid_selection();
 }
 
 fn is_help_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -361,16 +368,38 @@ fn ssh_handoff(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App)
     };
 
     let mut command = connect::build_command(&app.config, &host);
-    let target = connection_target_label(&app.config, &host);
-
-    match suspend_tui(terminal, || run_session(&mut command, &target))? {
-        Ok(()) => {
-            app.history.record(&host.name, &host.ip, &category_name);
-            let _ = app.history.save();
+    let outcome = suspend_tui(terminal, || {
+        eprintln!("Connecting to {} ({}) …", host.name, host.ip);
+        let code = run_session(&mut command)?;
+        if code == CONNECTION_FAILED {
+            wait_for_enter();
+        }
+        Ok::<_, anyhow::Error>(code)
+    })?;
+    match outcome {
+        Ok(CONNECTION_FAILED) => {
+            app.set_status_error(format!("Connection to {} failed", host.name));
+        }
+        Ok(_) => {
+            app.update_stores(|_, history| {
+                history.record(&host.name, &host.ip, &category_name);
+                history.save()
+            });
         }
         Err(err) => app.set_status_error(format!("{err:#}")),
     }
     Ok(())
+}
+
+/// What ssh exits with when the connection itself fails or is lost. Any
+/// other code is the remote command's.
+const CONNECTION_FAILED: i32 = 255;
+
+/// Hold the main screen so the error above stays readable; returning to the
+/// TUI would replace it at once.
+fn wait_for_enter() {
+    eprint!("\nConnection failed. Press Enter to return to hoppr … ");
+    let _ = io::stdin().read_line(&mut String::new());
 }
 
 /// Hand the real terminal to `session`, then take it back.
@@ -412,70 +441,18 @@ fn resume_tui(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     Ok(())
 }
 
-/// Run `command` on the inherited terminal until it exits. The error names
+/// Run `command` on the inherited terminal and return its exit code (see
+/// [`exit_code_for`]). The error names
 /// the program, since a missing `ssh`/`mosh` binary is the usual cause.
-fn run_session(command: &mut Command, target: &str) -> Result<()> {
+fn run_session(command: &mut Command) -> Result<i32> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    let status = command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .spawn()
+        .status()
         .with_context(|| format!("Could not start {program}"))?;
-    show_connecting_spinner(target, &mut child);
-    child
-        .wait()
-        .with_context(|| format!("Lost track of {program}"))?;
-    Ok(())
-}
-
-/// Render a brief "Connecting to …" spinner on stderr while the ssh child is
-/// establishing its session. Caps the animation so it can never linger over
-/// the remote shell's output: cleared as soon as the child exits, the
-/// 1.5 s budget is up, or we detect the connection has likely completed.
-fn show_connecting_spinner(target: &str, child: &mut std::process::Child) {
-    const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    const MAX_DURATION: Duration = Duration::from_millis(1500);
-    const FRAME_INTERVAL: Duration = Duration::from_millis(80);
-
-    let start = Instant::now();
-    let mut idx = 0usize;
-    loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            break;
-        }
-        if start.elapsed() >= MAX_DURATION {
-            break;
-        }
-        let mut err = io::stderr().lock();
-        let _ = write!(err, "\r\x1b[2K{} Connecting to {} …", FRAMES[idx], target);
-        let _ = err.flush();
-        drop(err);
-        thread::sleep(FRAME_INTERVAL);
-        idx = (idx + 1) % FRAMES.len();
-    }
-    let mut err = io::stderr().lock();
-    let _ = write!(err, "\r\x1b[2K");
-    let _ = err.flush();
-}
-
-fn connection_target_label(config: &Config, host: &Host) -> String {
-    let program = host
-        .command
-        .as_ref()
-        .unwrap_or(&config.defaults.command)
-        .program();
-    // Mirror connect::build_command: only ssh embeds a user@ prefix; for
-    // other programs the user is resolved by their own configuration.
-    let user = if program == "ssh" {
-        connect::effective_user(config, host)
-    } else {
-        None
-    };
-    match user {
-        Some(user) => format!("{user}@{}", host.ip),
-        None => host.ip.clone(),
-    }
+    Ok(exit_code_for(status))
 }
 
 /// Open the connection in a new terminal window without interrupting the TUI.
@@ -498,9 +475,11 @@ fn ssh_spawn(app: &mut App) {
 
     match app.terminal.spawn(&argv) {
         Ok(()) => {
-            app.history.record(&host.name, &host.ip, &category_name);
-            let _ = app.history.save();
             app.set_status_success(format!("Opened {} in new window", host.name));
+            app.update_stores(|_, history| {
+                history.record(&host.name, &host.ip, &category_name);
+                history.save()
+            });
         }
         Err(err) => {
             app.set_status_error(format!("Terminal launch failed: {err:#}"));
@@ -619,11 +598,12 @@ fn run_list(args: &ListArgs, config: &Config) -> Result<()> {
         })
         .collect();
 
+    let mut out = Vec::new();
     match args.format {
         ListFormat::Plain => {
             for cat in categories {
                 for host in &cat.hosts {
-                    println!("{}/{}\t{}", cat.name, host.name, host.ip);
+                    writeln!(out, "{}/{}\t{}", cat.name, host.name, host.ip)?;
                 }
             }
         }
@@ -633,16 +613,15 @@ fn run_list(args: &ListArgs, config: &Config) -> Result<()> {
                 sync: config.sync.clone(),
                 categories: categories.into_iter().cloned().collect(),
             };
-            println!("{}", printable_yaml(filtered)?);
+            writeln!(out, "{}", printable_yaml(filtered)?)?;
         }
-        ListFormat::Json => println!("{}", list_json(&categories)?),
+        ListFormat::Json => writeln!(out, "{}", list_json(&categories)?)?,
         ListFormat::Table => {
-            let mut writer = io::stdout().lock();
-            writeln!(writer, "CATEGORY            HOST                IP")?;
+            writeln!(out, "CATEGORY            HOST                IP")?;
             for cat in categories {
                 for host in &cat.hosts {
                     writeln!(
-                        writer,
+                        out,
                         "{:<20}{:<20}{}",
                         truncate(&cat.name, 18),
                         truncate(&host.name, 18),
@@ -652,7 +631,18 @@ fn run_list(args: &ListArgs, config: &Config) -> Result<()> {
             }
         }
     }
-    Ok(())
+    print_out(&out)
+}
+
+/// Write to stdout. A reader that stops early (`hoppr list | head`) is not
+/// an error.
+fn print_out(out: &[u8]) -> Result<()> {
+    match io::stdout().lock().write_all(out) {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
+            Err(err).context("failed to write to stdout")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// YAML for stdout. Takes the config by value because the dump is not the
@@ -668,31 +658,31 @@ fn printable_yaml(mut config: Config) -> Result<String> {
 fn run_history(args: &HistoryArgs, history: &HistoryStore) -> Result<()> {
     let entries: Vec<_> = history.recent(args.limit).collect();
 
+    let mut out = Vec::new();
     match args.format {
         ListFormat::Table => {
-            let mut writer = io::stdout().lock();
             writeln!(
-                writer,
+                out,
                 "{:<25} {:<20} {:<20} CONNECTED",
                 "HOST", "IP", "CATEGORY"
             )?;
             for e in &entries {
                 writeln!(
-                    writer,
+                    out,
                     "{:<25} {:<20} {:<20} {}",
                     truncate(&e.host_name, 23),
                     truncate(&e.ip, 18),
                     truncate(&e.category, 18),
-                    e.connected_at_display()
+                    e.connected_at_local()
                 )?;
             }
         }
         ListFormat::Plain => {
             for e in &entries {
-                println!("{}/{}\t{}", e.category, e.host_name, e.ip);
+                writeln!(out, "{}/{}\t{}", e.category, e.host_name, e.ip)?;
             }
         }
-        ListFormat::Json => println!("{}", history_json(&entries)?),
+        ListFormat::Json => writeln!(out, "{}", history_json(&entries)?)?,
         ListFormat::Yaml => {
             let data: Vec<_> = entries
                 .iter()
@@ -701,14 +691,14 @@ fn run_history(args: &HistoryArgs, history: &HistoryStore) -> Result<()> {
                     m.insert("host".into(), e.host_name.clone().into());
                     m.insert("ip".into(), e.ip.clone().into());
                     m.insert("category".into(), e.category.clone().into());
-                    m.insert("connected_at".into(), e.connected_at_display().into());
+                    m.insert("connected_at".into(), e.connected_at_utc().into());
                     yaml_serde::Value::Mapping(m)
                 })
                 .collect();
-            println!("{}", yaml_serde::to_string(&data)?);
+            writeln!(out, "{}", yaml_serde::to_string(&data)?)?;
         }
     }
-    Ok(())
+    print_out(&out)
 }
 
 #[derive(Serialize)]
@@ -756,7 +746,7 @@ fn history_json(entries: &[&HistoryEntry]) -> Result<String> {
             host: &entry.host_name,
             ip: &entry.ip,
             category: &entry.category,
-            connected_at: entry.connected_at_display(),
+            connected_at: entry.connected_at_utc(),
         })
         .collect();
     serde_json::to_string(&rows).context("serialize history as JSON")
@@ -773,10 +763,10 @@ fn truncate(input: &str, max: usize) -> String {
 
 /// Runs the connection and returns the exit code `hoppr connect` should end
 /// with, so a script can tell a failed remote shell from a clean one.
-fn run_connect(args: ConnectArgs, config: &Config) -> Result<i32> {
-    let host = find_host(config, &args.query)
+fn run_connect(args: ConnectArgs, config: &Config, history_path: &Path) -> Result<i32> {
+    let (category, host) = find_host(config, &args.query)
         .ok_or_else(|| anyhow!("no host matched query: {}", args.query))?;
-    let mut effective = host;
+    let mut effective = host.clone();
     if let Some(user) = args.user {
         effective.user = Some(user);
     }
@@ -787,7 +777,7 @@ fn run_connect(args: ConnectArgs, config: &Config) -> Result<i32> {
         effective.command = Some(config::ConnectCommand::Program(cmd));
     }
 
-    let command = connect::build_command(config, &effective);
+    let mut command = connect::build_command(config, &effective);
     if args.dry_run {
         let program = command.get_program().to_string_lossy().into_owned();
         let args: Vec<String> = command
@@ -797,13 +787,15 @@ fn run_connect(args: ConnectArgs, config: &Config) -> Result<i32> {
         println!("{program} {}", args.join(" "));
         return Ok(0);
     }
-    let mut command = command;
-    let status = command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()?;
-    Ok(exit_code_for(status))
+    let code = run_session(&mut command)?;
+    if code != CONNECTION_FAILED {
+        let mut history = HistoryStore::load(history_path);
+        history.record(&host.name, &host.ip, category);
+        if let Err(err) = history.save() {
+            eprintln!("hoppr: {err:#}");
+        }
+    }
+    Ok(code)
 }
 
 /// A child killed by a signal has no exit code; shells report it as
@@ -822,42 +814,31 @@ fn exit_code_for(status: ExitStatus) -> i32 {
     1
 }
 
-fn find_host(config: &Config, query: &str) -> Option<Host> {
-    let matcher = SkimMatcherV2::default();
-
-    if let Some((cat_q, host_q)) = query.split_once('/') {
-        return config
+/// The host a query names, with its category. A query containing a `/` that
+/// is no exact name only matches as `category/host`, never fuzzily.
+fn find_host<'a>(config: &'a Config, query: &str) -> Option<(&'a str, &'a Host)> {
+    let hosts = || {
+        config
             .categories
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(cat_q))
-            .and_then(|c| {
-                c.hosts
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case(host_q))
-                    .cloned()
-            });
+            .flat_map(|c| c.hosts.iter().map(move |h| (c.name.as_str(), h)))
+    };
+    let exact = hosts()
+        .find(|(_, h)| h.name.eq_ignore_ascii_case(query) || h.ip.eq_ignore_ascii_case(query))
+        .or_else(|| hosts().find(|(c, h)| format!("{c}/{}", h.name).eq_ignore_ascii_case(query)));
+    if exact.is_some() || query.contains('/') {
+        return exact;
     }
 
-    let exact = config
-        .categories
-        .iter()
-        .flat_map(|c| &c.hosts)
-        .find(|h| h.name.eq_ignore_ascii_case(query) || h.ip.eq_ignore_ascii_case(query));
-    if let Some(h) = exact {
-        return Some(h.clone());
-    }
-
-    let mut scored: Vec<(i64, &Host)> = config
-        .categories
-        .iter()
-        .flat_map(|c| &c.hosts)
-        .filter_map(|h| {
+    let matcher = SkimMatcherV2::default();
+    let mut scored: Vec<_> = hosts()
+        .filter_map(|(c, h)| {
             let hay = format!("{} {}", h.name, h.ip);
-            matcher.fuzzy_match(&hay, query).map(|s| (s, h))
+            matcher.fuzzy_match(&hay, query).map(|s| (s, (c, h)))
         })
         .collect();
     scored.sort_by_key(|(score, _)| Reverse(*score));
-    scored.first().map(|(_, h)| (*h).clone())
+    scored.first().map(|(_, found)| *found)
 }
 
 #[cfg(test)]
@@ -867,7 +848,7 @@ mod tests {
     #[test]
     fn run_session_reports_the_program_that_could_not_be_started() {
         let mut command = Command::new("hoppr-test-no-such-program");
-        let err = run_session(&mut command, "ops@10.0.0.1").expect_err("spawn fails");
+        let err = run_session(&mut command).expect_err("spawn fails");
         let message = format!("{err:#}");
         assert!(
             message.starts_with("Could not start hoppr-test-no-such-program: "),
@@ -914,6 +895,7 @@ mod tests {
                     host("clean", "exit 0"),
                     host("failing", "exit 7"),
                     host("killed", "kill -TERM $$"),
+                    host("refused", "exit 255"),
                 ],
             }],
             ..Config::default()
@@ -923,14 +905,44 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_connect_returns_the_exit_code_of_the_child() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let history_path = dir.path().join("history.yaml");
         let config = config_with_cmd_hosts();
         let code = |query: &str, dry_run: bool| {
-            run_connect(connect_args(query, dry_run), &config).expect("child runs")
+            run_connect(connect_args(query, dry_run), &config, &history_path).expect("child runs")
         };
         assert_eq!(code("local/clean", false), 0);
         assert_eq!(code("local/failing", false), 7);
         assert_eq!(code("local/killed", false), 128 + 15);
         assert_eq!(code("local/failing", true), 0);
+        assert_eq!(code("local/refused", false), CONNECTION_FAILED);
+
+        let history = HistoryStore::load(&history_path);
+        let recorded: Vec<_> = history.recent(9).map(|e| e.host_name.as_str()).collect();
+        assert_eq!(recorded, ["killed", "failing", "clean"]);
+    }
+
+    #[test]
+    fn find_host_accepts_names_containing_a_slash() {
+        let host = |name: &str| Host {
+            name: name.into(),
+            ip: name.into(),
+            ..Host::default()
+        };
+        let config = Config {
+            categories: vec![Category {
+                name: "eu/west".into(),
+                icon: None,
+                hosts: vec![host("rack/1"), host("db")],
+            }],
+            ..Config::default()
+        };
+        let found = |query: &str| find_host(&config, query).map(|(_, h)| h.name.as_str());
+        assert_eq!(found("rack/1"), Some("rack/1"));
+        assert_eq!(found("EU/west/db"), Some("db"));
+        assert_eq!(found("eu/west/rack/1"), Some("rack/1"));
+        assert_eq!(found("west/db"), None);
+        assert_eq!(found("rck"), Some("rack/1"));
     }
 
     fn browsing_app(dir: &tempfile::TempDir) -> App {

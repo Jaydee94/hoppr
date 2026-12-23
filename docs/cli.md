@@ -48,7 +48,7 @@ hoppr connect db --command mosh --dry-run
 | `--command`      | Override the program (e.g. `mosh`, `telnet`).            |
 | `--dry-run`      | Print the resolved command instead of executing it.      |
 
-Matching: exact name → exact IP → `category/name` form → fuzzy match across name + IP.
+Matching: exact name → exact IP → `category/name` form → fuzzy match across name + IP. Names may contain `/` themselves; a query with a `/` is never matched fuzzily.
 
 ### `hoppr list` / `hoppr ls`
 
@@ -90,7 +90,9 @@ See [`docs/sync.md`](sync.md) for the full story.
 
 ### `hoppr history`
 
-Show the connection history (last 50 connections, most recent first). A host has one entry per category + name + IP, moved to the top each time you connect; the same machine listed under two categories keeps an entry for each.
+Show the connection history (last 50 connections, most recent first). A host has one entry per category + name + IP, moved to the top each time you connect; the same machine listed under two categories keeps an entry for each. Connections from the TUI and from `hoppr connect` are both recorded, except those that end with exit code `255`: that is how `ssh` reports a connection that failed or was lost.
+
+`table` output shows local time; `json` and `yaml` stay in UTC.
 
 ```bash
 hoppr history

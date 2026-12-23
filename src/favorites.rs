@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -49,30 +48,37 @@ pub struct FavoritesStore {
 
 impl FavoritesStore {
     pub fn load(path: &Path) -> Self {
-        let entries = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| yaml_serde::from_str::<FavoritesFile>(&s).ok())
-            .map(|f| f.favorites)
-            .unwrap_or_default();
         let mut store = Self {
             favorites: HashMap::new(),
             legacy_keys: BTreeSet::new(),
             path: path.to_owned(),
         };
-        for entry in entries {
+        if let Err(err) = store.reload() {
+            eprintln!("hoppr: {err:#}");
+        }
+        store
+    }
+
+    /// Pick up what other hoppr windows saved. Call it before a change, as
+    /// [`Self::save`] writes the whole file.
+    pub fn reload(&mut self) -> Result<()> {
+        let file: FavoritesFile = storage::load_or_set_aside(&self.path, "favorites")?;
+        self.favorites.clear();
+        self.legacy_keys.clear();
+        for entry in file.favorites {
             match entry {
-                Entry::Pair { category, host } => store.star(&category, &host),
+                Entry::Pair { category, host } => self.star(&category, &host),
                 Entry::Key(key) => match key.split_once(SEPARATOR) {
                     Some((category, host)) if !host.contains(SEPARATOR) => {
-                        store.star(category, host);
+                        self.star(category, host);
                     }
                     _ => {
-                        store.legacy_keys.insert(key);
+                        self.legacy_keys.insert(key);
                     }
                 },
             }
         }
-        store
+        Ok(())
     }
 
     /// Resolve the ambiguous keys of an older file. A key becomes a star on
@@ -199,6 +205,8 @@ pub fn default_favorites_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -215,6 +223,19 @@ mod tests {
         assert!(!store.toggle("prod", "web-01"));
         assert!(!store.is_favorite("prod", "web-01"));
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_set_aside_instead_of_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("favorites.yaml");
+        let broken = "favorites:\n- prod/web-01\n- 5\n";
+        fs::write(&path, broken).unwrap();
+        let mut store = FavoritesStore::load(&path);
+        store.toggle("prod", "db-01");
+        store.save().unwrap();
+        let backup = fs::read_to_string(tmp.path().join("favorites.yaml.bak")).unwrap();
+        assert_eq!(backup, broken);
     }
 
     #[test]

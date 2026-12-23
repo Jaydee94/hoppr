@@ -40,6 +40,33 @@ where
         .with_context(|| format!("invalid YAML in {kind} file: {}", path.display()))
 }
 
+/// Like [`load_yaml`] for files hoppr rewrites as a whole: a missing file is
+/// the default, and one that cannot be read is moved to `<name>.bak` so the
+/// next save does not destroy what was in it.
+pub(crate) fn load_or_set_aside<T>(path: &Path, kind: &str) -> Result<T>
+where
+    T: DeserializeOwned + Default,
+{
+    if !path.exists() {
+        return Ok(T::default());
+    }
+    load_yaml(path, kind).or_else(|err| {
+        let backup = with_suffix(path, ".bak");
+        fs::rename(path, &backup)
+            .with_context(|| format!("failed to move aside {}", path.display()))?;
+        Err(err.context(format!(
+            "unreadable {kind} file kept as {}",
+            backup.display()
+        )))
+    })
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.to_path_buf();
+    out.as_mut_os_string().push(suffix);
+    out
+}
+
 /// Serialize `value` to `path`, creating parent directories as needed.
 ///
 /// The YAML is staged in a sibling `<name>.tmp` file and renamed over the
@@ -67,9 +94,7 @@ fn staging_path(path: &Path, kind: &str) -> PathBuf {
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from(format!("{kind}.yaml")), OsString::from);
-    let mut tmp = parent.join(file_name);
-    tmp.as_mut_os_string().push(".tmp");
-    tmp
+    with_suffix(&parent.join(file_name), ".tmp")
 }
 
 /// An owner-only file is created with its final mode, so its contents are
