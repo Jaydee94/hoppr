@@ -46,7 +46,9 @@ hoppr connect db --command mosh --dry-run
 | `-u, --user`     | Override the user from config.                           |
 | `-p, --port`     | Override the port.                                       |
 | `--command`      | Override the program (e.g. `mosh`, `telnet`).            |
-| `--dry-run`      | Print the resolved command instead of executing it.      |
+| `--dry-run`      | Print the resolved command instead of executing it, quoted for a POSIX shell. |
+
+`--command` also replaces a host's raw `cmd`. `--user` and `--port` cannot change a raw `cmd`; without `--command` they are refused for such a host.
 
 Matching: exact name → exact IP → `category/name` form → fuzzy match across name + IP. Names may contain `/` themselves; a query with a `/` is never matched fuzzily.
 
@@ -73,7 +75,7 @@ hoppr list --format json
 | --------------------- | --------------------------------------------------------- |
 | `hoppr config path`   | Print the active config file path.                        |
 | `hoppr config show`   | Dump the resolved YAML to stdout.                         |
-| `hoppr config edit`   | Open the file in `$VISUAL` / `$EDITOR`.                   |
+| `hoppr config edit`   | Open the file in `$VISUAL` / `$EDITOR`, which may carry arguments (`code --wait`) but no spaces in the program path. |
 | `hoppr config init`   | Write a starter config. Use `--force` to overwrite.       |
 
 `hoppr config show` (and `hoppr list --format yaml`) is meant for reading, not for restoring a config: credentials embedded in the `sync.repo` URL are stripped, so `https://user:token@host/team/hosts.git` is printed as `https://host/team/hosts.git` and `ssh://git:password@host/team/hosts.git` as `ssh://git@host/team/hosts.git`. The file named by `hoppr config path` is the source of truth — copy that file, not the dump, when you move a config to another machine.
@@ -136,4 +138,4 @@ Supported: `bash`, `zsh`, `fish`, `elvish`, `powershell`.
 | `2`     | usage error (see stderr): unknown flag or subcommand, missing or invalid argument        |
 | *other* | `hoppr connect` only: the exit code of the remote-shell program                          |
 
-`hoppr connect` exits with the exit code of the program it ran, so a script can tell a failed connection from a clean one (`ssh` itself returns `255` on a connection error, otherwise the remote command's status). If the program was killed by a signal, the code is `128 + signal` on Unix; if no code is available at all, it is `1`. A `1` or `2` can therefore also come from the program itself. Connecting from inside the TUI never ends hoppr, whatever the program returned.
+`hoppr connect` exits with the exit code of the program it ran, so a script can tell a failed connection from a clean one (`ssh` itself returns `255` on a connection error, otherwise the remote command's status). If the program was killed by a signal, the code is `128 + signal` on Unix; if no code is available at all, it is `1`. A `1` or `2` can therefore also come from the program itself. Connecting from inside the TUI never ends hoppr, whatever the program returned. On Unix that includes `Ctrl+C` while the connection is being set up.

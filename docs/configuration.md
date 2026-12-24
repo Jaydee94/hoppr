@@ -55,7 +55,7 @@ categories:
 | `command`          | string \| obj  | `ssh`   | Default connect command for hosts that don't set one.              |
 | `port`             | `u16`          | `22`    | Default port substituted into `{port}` and `ssh -p`.               |
 | `user`             | string         | none    | Fallback user for the `ssh` shorthand when a host has no `user` field. When unset (or when the connect program isn't `ssh`), hoppr omits the `user@` prefix entirely so `ssh_config` (`User` directive) or the program's own default can take over. |
-| `terminal_command` | string         | auto    | Terminal emulator used by `t` (open in new tab). When unset, hoppr auto-detects from the environment (Windows Terminal, iTerm2, GNOME Terminal, Konsole, xterm). Examples: `"wt"`, `"gnome-terminal"`, `"alacritty -e"`. Editable from the TUI: Settings → Connection defaults → Terminal command. |
+| `terminal_command` | string         | auto    | Terminal emulator used by `t` (open in new tab). When unset, hoppr auto-detects from the environment (Windows Terminal, iTerm2, GNOME Terminal, Konsole, xterm). The names `wt`, `gnome-terminal`, `konsole` and `xterm` work on their own; for any other terminal include the flag that precedes a command, e.g. `"alacritty -e"`. Editable from the TUI: Settings → Connection defaults → Terminal command. |
 
 ### Alternative connect commands
 
@@ -75,7 +75,7 @@ Only `ssh` embeds the resolved `user@` prefix in the rendered command — every 
 | `ssh`         | `ssh -p <port> [<user>@]<host>`                  |
 | `autossh`     | `autossh -p <port> <host>`                       |
 | `mosh`        | `mosh [--ssh "ssh -p <port>"] <host>`            |
-| `telnet`      | `telnet <host> <port>`                           |
+| `telnet`      | `telnet <host> [<port>]` — only a port set on the host, not `defaults.port` |
 | _(other)_     | `<program> <host>`                               |
 
 **Template** — full control. Supports `{user}`, `{host}`, `{ip}`, `{port}`, `{name}` placeholders:
@@ -143,6 +143,7 @@ For `mosh`, `autossh`, `telnet`, and any other shorthand program, hoppr never wr
 ## Editing
 
 - **Hand-edit** the YAML in any editor. `hoppr config edit` opens `$EDITOR`.
+- **Unknown keys** (usually typos such as `categorys` or `adress`) are named in a warning at startup. They have no effect, and saving in the TUI drops them.
 - **Symlinks** are followed: when `config.yaml` links into a dotfiles repo, hoppr writes the linked file, and creates it if it does not exist yet.
 - **In-TUI** via the settings menu (`e` from the main screen). Categories, hosts and global defaults all editable; save with `Ctrl+S`. The host form exposes both the `Program` and `Args` fields, so structured `Template` commands can be authored without dropping to YAML. The `Args` input splits on spaces: when an existing argument contains a space, edit the args in the YAML file. Fields you do not touch are kept exactly as they are.
 - **Central repo** via `hoppr sync push` — while sync is active, hosts live in the clone of the shared repo and `categories` in this file are not used; `defaults` and the `sync` stanza stay on the local machine. See [`docs/sync.md`](sync.md).

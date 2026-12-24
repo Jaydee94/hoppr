@@ -1,3 +1,8 @@
+#[cfg(unix)]
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     cmp::Reverse,
     io::{self, Stdout, Write},
@@ -6,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::CommandFactory;
 use clap_complete::generate;
 use crossterm::{
@@ -21,6 +26,8 @@ use crossterm::{
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use serde::Serialize;
+#[cfg(unix)]
+use signal_hook::consts::SIGINT;
 
 mod app;
 mod cli;
@@ -90,14 +97,26 @@ fn main() -> Result<()> {
 /// A loaded config plus what the TUI needs to know about its sync state.
 struct Loaded {
     config: Config,
+    /// Paths of config keys hoppr does not know, usually typos.
+    unknown_keys: Vec<String>,
     status: SyncStatus,
     /// See [`App::inventory_source`].
     inventory_source: Option<PathBuf>,
 }
 
 fn load_with_sync(cli: &Cli, config_path: &Path) -> Result<Loaded> {
+    let config = Config::load_or_default(config_path)?;
+    let unknown_keys = if config_path.exists() {
+        config.unknown_keys(config_path)?
+    } else {
+        Vec::new()
+    };
+    if !unknown_keys.is_empty() {
+        eprintln!("hoppr: {}", unknown_keys_warning(&unknown_keys));
+    }
     let mut loaded = Loaded {
-        config: Config::load_or_default(config_path)?,
+        config,
+        unknown_keys,
         status: SyncStatus::Disabled,
         inventory_source: None,
     };
@@ -132,6 +151,13 @@ fn load_with_sync(cli: &Cli, config_path: &Path) -> Result<Loaded> {
     Ok(loaded)
 }
 
+fn unknown_keys_warning(keys: &[String]) -> String {
+    format!(
+        "unknown config keys (saving in the TUI drops them): {}",
+        keys.join(", ")
+    )
+}
+
 fn run_tui(loaded: Loaded, config_path: PathBuf) -> Result<()> {
     let history = HistoryStore::load(&default_history_path());
     let favorites = FavoritesStore::load(&favorites::default_favorites_path());
@@ -146,6 +172,9 @@ fn run_tui(loaded: Loaded, config_path: PathBuf) -> Result<()> {
         terminal_launcher,
     );
     app.inventory_source = loaded.inventory_source;
+    if !loaded.unknown_keys.is_empty() {
+        app.set_status_error(unknown_keys_warning(&loaded.unknown_keys));
+    }
     // Stamp the freshness chip if we actually contacted the remote, and
     // probe the local clone so the "unpushed" indicator is accurate from
     // the first frame.
@@ -460,6 +489,8 @@ fn resume_tui(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
 /// [`exit_code_for`]). The error names
 /// the program, since a missing `ssh`/`mosh` binary is the usual cause.
 fn run_session(command: &mut Command) -> Result<i32> {
+    #[cfg(unix)]
+    let _survive = SurviveInterrupt::new()?;
     let program = command.get_program().to_string_lossy().into_owned();
     let status = command
         .stdin(Stdio::inherit())
@@ -468,6 +499,39 @@ fn run_session(command: &mut Command) -> Result<i32> {
         .status()
         .with_context(|| format!("Could not start {program}"))?;
     Ok(exit_code_for(status))
+}
+
+/// Ctrl+C while a session runs reaches the whole foreground process group.
+/// It is meant for the session, so hoppr stays alive until this is dropped.
+#[cfg(unix)]
+struct SurviveInterrupt(&'static Arc<AtomicBool>);
+
+#[cfg(unix)]
+impl SurviveInterrupt {
+    fn new() -> Result<Self> {
+        // A handler rather than SIG_IGN, which the session would inherit.
+        // Registered once: each one left behind would terminate hoppr by
+        // itself whenever its own flag is set.
+        static TERMINATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+        let terminate = match TERMINATE.get() {
+            Some(flag) => flag,
+            None => {
+                let flag = Arc::new(AtomicBool::new(true));
+                signal_hook::flag::register_conditional_default(SIGINT, flag.clone())
+                    .context("failed to handle Ctrl+C")?;
+                TERMINATE.get_or_init(|| flag)
+            }
+        };
+        terminate.store(false, Ordering::SeqCst);
+        Ok(Self(terminate))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SurviveInterrupt {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Open the connection in a new terminal window without interrupting the TUI.
@@ -479,16 +543,7 @@ fn ssh_spawn(app: &mut App) {
         return;
     };
 
-    let command = connect::build_command(&app.config, &host);
-    let program = command.get_program().to_string_lossy().into_owned();
-    let args: Vec<String> = command
-        .get_args()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let mut argv = vec![program];
-    argv.extend(args);
-
-    match app.terminal.spawn(&argv) {
+    match app.terminal.spawn(&connect::argv(&app.config, &host)) {
         Ok(()) => {
             app.set_status_success(format!("Opened {} in new window", host.name));
             app.update_stores(|_, history| {
@@ -517,16 +572,21 @@ fn run_config_cmd(cmd: &ConfigCmd, config_path: &Path) -> Result<()> {
             if !config_path.exists() {
                 Config::default().save(config_path)?;
             }
-            let editor = std::env::var("VISUAL")
-                .or_else(|_| std::env::var("EDITOR"))
-                .unwrap_or_else(|_| {
+            let editor = ["VISUAL", "EDITOR"]
+                .into_iter()
+                .filter_map(|name| std::env::var(name).ok())
+                .find(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
                     if cfg!(target_os = "windows") {
                         "notepad".into()
                     } else {
                         "vi".into()
                     }
                 });
-            let status = Command::new(editor).arg(config_path).status()?;
+            let status = editor_command(&editor)
+                .arg(config_path)
+                .status()
+                .with_context(|| format!("could not start editor: {editor}"))?;
             if !status.success() {
                 return Err(anyhow!("editor exited with {status}"));
             }
@@ -544,6 +604,14 @@ fn run_config_cmd(cmd: &ConfigCmd, config_path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `$EDITOR` may carry arguments (`code --wait`).
+fn editor_command(editor: &str) -> Command {
+    let mut parts = editor.split_whitespace();
+    let mut command = Command::new(parts.next().unwrap_or_default());
+    command.args(parts);
+    command
 }
 
 fn starter_config() -> Config {
@@ -705,18 +773,7 @@ fn run_history(args: &HistoryArgs, history: &HistoryStore) -> Result<()> {
         }
         ListFormat::Json => writeln!(out, "{}", history_json(&entries)?)?,
         ListFormat::Yaml => {
-            let data: Vec<_> = entries
-                .iter()
-                .map(|e| {
-                    let mut m = yaml_serde::Mapping::new();
-                    m.insert("host".into(), e.host_name.clone().into());
-                    m.insert("ip".into(), e.ip.clone().into());
-                    m.insert("category".into(), e.category.clone().into());
-                    m.insert("connected_at".into(), e.connected_at_utc().into());
-                    yaml_serde::Value::Mapping(m)
-                })
-                .collect();
-            writeln!(out, "{}", yaml_serde::to_string(&data)?)?;
+            writeln!(out, "{}", yaml_serde::to_string(&history_rows(&entries))?)?;
         }
     }
     print_out(&out)
@@ -735,7 +792,7 @@ struct JsonHost<'a> {
 }
 
 #[derive(Serialize)]
-struct JsonHistoryEntry<'a> {
+struct HistoryRow<'a> {
     host: &'a str,
     ip: &'a str,
     category: &'a str,
@@ -760,17 +817,20 @@ fn list_json(categories: &[&Category]) -> Result<String> {
     serde_json::to_string(&rows).context("serialize host list as JSON")
 }
 
-fn history_json(entries: &[&HistoryEntry]) -> Result<String> {
-    let rows: Vec<JsonHistoryEntry> = entries
+fn history_rows<'a>(entries: &[&'a HistoryEntry]) -> Vec<HistoryRow<'a>> {
+    entries
         .iter()
-        .map(|entry| JsonHistoryEntry {
+        .map(|entry| HistoryRow {
             host: &entry.host_name,
             ip: &entry.ip,
             category: &entry.category,
             connected_at: entry.connected_at_utc(),
         })
-        .collect();
-    serde_json::to_string(&rows).context("serialize history as JSON")
+        .collect()
+}
+
+fn history_json(entries: &[&HistoryEntry]) -> Result<String> {
+    serde_json::to_string(&history_rows(entries)).context("serialize history as JSON")
 }
 
 fn truncate(input: &str, max: usize) -> String {
@@ -787,6 +847,14 @@ fn truncate(input: &str, max: usize) -> String {
 fn run_connect(args: ConnectArgs, config: &Config, history_path: &Path) -> Result<i32> {
     let (category, host) = find_host(config, &args.query)
         .ok_or_else(|| anyhow!("no host matched query: {}", args.query))?;
+    if host.cmd.is_some() && args.command.is_none() && (args.user.is_some() || args.port.is_some())
+    {
+        bail!(
+            "{} has a raw `cmd`, which --user and --port cannot change; add --command to \
+             replace it",
+            host.name
+        );
+    }
     let mut effective = host.clone();
     if let Some(user) = args.user {
         effective.user = Some(user);
@@ -796,18 +864,17 @@ fn run_connect(args: ConnectArgs, config: &Config, history_path: &Path) -> Resul
     }
     if let Some(cmd) = args.command {
         effective.command = Some(config::ConnectCommand::Program(cmd));
+        effective.cmd = None;
     }
 
-    let mut command = connect::build_command(config, &effective);
     if args.dry_run {
-        let program = command.get_program().to_string_lossy().into_owned();
-        let args: Vec<String> = command
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        println!("{program} {}", args.join(" "));
+        println!(
+            "{}",
+            connect::shell_join(&connect::argv(config, &effective))
+        );
         return Ok(0);
     }
+    let mut command = connect::build_command(config, &effective);
     let code = run_session(&mut command)?;
     if code != CONNECTION_FAILED {
         let mut history = HistoryStore::load(history_path);
@@ -887,6 +954,31 @@ mod tests {
         assert_eq!(exit_code_for(ExitStatus::from_raw(255 << 8)), 255);
         assert_eq!(exit_code_for(ExitStatus::from_raw(15)), 128 + 15);
         assert_eq!(exit_code_for(ExitStatus::from_raw(9)), 128 + 9);
+    }
+
+    #[test]
+    fn editor_command_splits_arguments_off_the_program() {
+        let command = editor_command("code --wait");
+        assert_eq!(command.get_program(), "code");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--wait"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overrides_replace_a_raw_cmd_or_are_refused() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let history_path = dir.path().join("history.yaml");
+        let config = config_with_cmd_hosts();
+
+        let mut args = connect_args("local/failing", false);
+        args.command = Some("true".into());
+        let code = run_connect(args, &config, &history_path).expect("runs `true`");
+        assert_eq!(code, 0);
+
+        let mut args = connect_args("local/clean", false);
+        args.port = Some(2222);
+        let err = run_connect(args, &config, &history_path).expect_err("cannot apply a port");
+        assert!(err.to_string().contains("raw `cmd`"), "{err}");
     }
 
     #[cfg(unix)]

@@ -39,7 +39,7 @@ pub struct Defaults {
     pub port: u16,
     /// Default username when a host omits `user` and `$USER` is empty.
     pub user: Option<String>,
-    /// Terminal emulator used by "open in new window" (Shift+Enter).
+    /// Terminal emulator used by `t` (open in a new window).
     /// When unset, hoppr auto-detects from the environment.
     /// Examples: `"wt"`, `"gnome-terminal"`, `"xterm"`, `"alacritty -e"`.
     pub terminal_command: Option<String>,
@@ -132,6 +132,37 @@ pub struct Host {
     pub command: Option<ConnectCommand>,
 }
 
+fn collect_unknown_keys(
+    raw: &yaml_serde::Value,
+    known: &yaml_serde::Value,
+    at: &str,
+    unknown: &mut Vec<String>,
+) {
+    use yaml_serde::Value;
+    match (raw, known) {
+        (Value::Mapping(raw), Value::Mapping(known)) => {
+            for (key, value) in raw {
+                let name = key.as_str().unwrap_or("?");
+                let path = if at.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{at}.{name}")
+                };
+                match known.get(key) {
+                    Some(known) => collect_unknown_keys(value, known, &path, unknown),
+                    None => unknown.push(path),
+                }
+            }
+        }
+        (Value::Sequence(raw), Value::Sequence(known)) => {
+            for (i, (raw, known)) in raw.iter().zip(known).enumerate() {
+                collect_unknown_keys(raw, known, &format!("{at}[{i}]"), unknown);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The file `path` points to, following symlinks. Unlike `canonicalize` this
 /// also works while the last link's target does not exist yet.
 fn link_target(path: &Path) -> Result<PathBuf> {
@@ -159,6 +190,16 @@ impl Config {
 
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         storage::load_yaml(path.as_ref(), "config")
+    }
+
+    /// Keys in the file at `path` that did not end up in this config, which
+    /// was loaded from it. Found by comparing with what a save would write.
+    pub fn unknown_keys(&self, path: &Path) -> Result<Vec<String>> {
+        let raw: yaml_serde::Value = storage::load_yaml(path, "config")?;
+        let known = yaml_serde::to_value(self).context("serialize config")?;
+        let mut unknown = Vec::new();
+        collect_unknown_keys(&raw, &known, "", &mut unknown);
+        Ok(unknown)
     }
 
     /// Written owner-only: the file can hold a `sync.repo` URL with an
@@ -368,6 +409,27 @@ categories:
         assert_eq!(cfg.categories[0].hosts[0].port, Some(2222));
         assert_eq!(cfg.defaults.port, 2022);
         assert_eq!(cfg.defaults.command.program(), "ssh");
+    }
+
+    #[test]
+    fn unknown_keys_are_named_with_their_place() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("config.yaml");
+        fs::write(
+            &path,
+            "categorys: []\ndefaults: {command: {program: ssh, arg: [x]}}\nsync:\n\
+             categories:\n- name: a\n  hosts:\n  - {name: h, adress: 1.1.1.1}\n",
+        )
+        .expect("write");
+        let config = Config::load_from_path(&path).expect("load");
+        assert_eq!(
+            config.unknown_keys(&path).expect("compare"),
+            [
+                "categorys",
+                "defaults.command.arg",
+                "categories[0].hosts[0].adress"
+            ]
+        );
     }
 
     #[test]

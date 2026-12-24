@@ -37,6 +37,8 @@ impl SyncContext {
             .path
             .clone()
             .filter(|p| !contains_parent_traversal(p))
+            .map(|p| without_current_dir(&p))
+            .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "config.yaml".into());
         Some(Self {
             repo_url,
@@ -65,6 +67,15 @@ fn contains_parent_traversal(path: &str) -> bool {
     Path::new(path)
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Drop `.` segments: git knows the file as `config.yaml` only, and would
+/// report `./config.yaml` as missing from the repo.
+fn without_current_dir(path: &str) -> String {
+    path.split('/')
+        .filter(|segment| *segment != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Strip embedded credentials from a `scheme://` URL so secrets aren't
@@ -317,9 +328,10 @@ pub fn ensure_repo(ctx: &SyncContext) -> Result<SyncStatus> {
         let mut builder = git2::build::RepoBuilder::new();
         builder.fetch_options(fetch_opts);
         builder.branch(&ctx.branch);
-        builder
+        let repo = builder
             .clone(&ctx.repo_url, &ctx.local_clone)
             .with_context(|| format!("failed to clone {}", ctx.safe_url()))?;
+        protect_git_config(&repo)?;
         return Ok(SyncStatus::Pulled);
     }
 
@@ -408,6 +420,7 @@ fn open_clone(ctx: &SyncContext) -> Result<Repository> {
         repo.remote_set_url("origin", &ctx.repo_url)
             .context("failed to update the credentials of origin")?;
     }
+    protect_git_config(&repo)?;
     let head = repo
         .find_reference("HEAD")
         .context("HEAD missing")?
@@ -424,6 +437,27 @@ fn open_clone(ctx: &SyncContext) -> Result<Repository> {
         ));
     }
     Ok(repo)
+}
+
+/// Make `.git/config` readable by the owner only: its remote URL can hold a
+/// token. Needed after every write, as libgit2 replaces the file.
+#[cfg(unix)]
+fn protect_git_config(repo: &Repository) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = repo.path().join("config");
+    fs::metadata(&path)
+        .and_then(|meta| {
+            if meta.permissions().mode() & 0o077 == 0 {
+                return Ok(());
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        })
+        .with_context(|| format!("failed to restrict access to {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn protect_git_config(_repo: &Repository) -> Result<()> {
+    Ok(())
 }
 
 /// Read the shared inventory from the clone; `None` when the repo does not
@@ -1184,6 +1218,41 @@ mod tests {
         other.file_in_repo = "lab.yaml".into();
         ensure_repo(&other).expect("clone");
         assert_eq!(read(&other), hosts(&["mine"]));
+    }
+
+    #[test]
+    fn a_path_with_a_current_dir_segment_still_follows_the_team() {
+        let team = Team::new();
+        let (ann, bob) = (team.user("ann"), team.user("bob"));
+        let bob = SyncContext::from(&SyncConfig {
+            repo: Some(bob.repo_url.clone()),
+            path: Some(format!("./{}", bob.file_in_repo)),
+            local: Some(bob.local_clone.to_string_lossy().into_owned()),
+            ..SyncConfig::default()
+        })
+        .expect("context");
+        ensure_repo(&ann).expect("clone");
+        ensure_repo(&bob).expect("clone");
+        edit(&ann, &["a", "b", "ann"]);
+        push_inventory(&ann, &Inventory::default(), "push").expect("push");
+        ensure_repo(&bob).expect("pull");
+        assert_eq!(read(&bob), hosts(&["a", "b", "ann"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_git_config_of_the_clone_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let team = Team::new();
+        let ann = team.user("ann");
+        let config = ann.local_clone.join(".git/config");
+        let mode = || fs::metadata(&config).expect("stat").permissions().mode() & 0o777;
+        ensure_repo(&ann).expect("clone");
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(local_repo_ready(&ann));
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]
