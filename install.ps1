@@ -43,14 +43,24 @@ if ($InstalledVersion -eq $LatestVersion) {
 }
 
 $AssetName   = 'hoppr-windows-x86_64.zip'
-$DownloadUrl = "https://github.com/$Repo/releases/download/$LatestTag/$AssetName"
+$ReleaseUrl  = "https://github.com/$Repo/releases/download/$LatestTag"
 $TempDir     = Join-Path $env:TEMP "hoppr-install-$(Get-Random)"
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 
 try {
     Write-Host "Downloading $AssetName..."
     $ZipPath = Join-Path $TempDir $AssetName
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath
+    Invoke-WebRequest -Uri "$ReleaseUrl/$AssetName" -OutFile $ZipPath
+    $ChecksumPath = Join-Path $TempDir 'checksums.txt'
+    Invoke-WebRequest -Uri "$ReleaseUrl/checksums.txt" -OutFile $ChecksumPath
+
+    $Expected = Get-Content $ChecksumPath |
+                Where-Object { ($_ -split '\s+')[1] -eq $AssetName } |
+                ForEach-Object { ($_ -split '\s+')[0] }
+    $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
+    if (-not $Expected -or $Actual -ne $Expected) {
+        throw "Checksum mismatch for $AssetName, not installing it"
+    }
 
     Write-Host 'Extracting...'
     Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
