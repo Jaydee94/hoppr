@@ -54,9 +54,19 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked --all-features
 
+  msrv:
+    name: minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      # Named explicitly, or rust-toolchain.toml selects stable again.
+      - run: cargo +1.88 check --locked
+
   build:
     name: release build (${{ matrix.os }})
-    needs: [fmt, clippy, test]
+    needs: [fmt, clippy, test, msrv]
     strategy:
       fail-fast: false
       matrix:
