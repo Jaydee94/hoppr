@@ -110,22 +110,6 @@ impl HostForm {
         }
     }
 
-    pub fn next_field(&mut self) {
-        self.focused = (self.focused + 1) % self.fields.len();
-    }
-
-    pub fn prev_field(&mut self) {
-        self.focused = (self.focused + self.fields.len() - 1) % self.fields.len();
-    }
-
-    pub fn push_char(&mut self, ch: char) {
-        self.fields[self.focused].push(ch);
-    }
-
-    pub fn pop_char(&mut self) {
-        self.fields[self.focused].pop();
-    }
-
     pub fn to_host(&self) -> Result<Host, String> {
         let name = self.fields[0].trim();
         let ip = self.fields[1].trim();
@@ -257,22 +241,6 @@ impl CategoryForm {
             0 if self.fields[0].trim().is_empty() => Some("required"),
             _ => None,
         }
-    }
-
-    pub fn next_field(&mut self) {
-        self.focused = (self.focused + 1) % self.fields.len();
-    }
-
-    pub fn prev_field(&mut self) {
-        self.focused = (self.focused + self.fields.len() - 1) % self.fields.len();
-    }
-
-    pub fn push_char(&mut self, ch: char) {
-        self.fields[self.focused].push(ch);
-    }
-
-    pub fn pop_char(&mut self) {
-        self.fields[self.focused].pop();
     }
 
     pub fn apply(&self, target: &mut Category) -> Result<(), String> {

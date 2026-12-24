@@ -369,6 +369,18 @@ fn handle_hosts(
     Action::None
 }
 
+/// Moving between and typing into the text inputs of a form.
+fn edit_fields(fields: &mut [String], focused: &mut usize, code: KeyCode, modifiers: KeyModifiers) {
+    match code {
+        KeyCode::Tab | KeyCode::Down => *focused = (*focused + 1) % fields.len(),
+        KeyCode::BackTab | KeyCode::Up => *focused = (*focused + fields.len() - 1) % fields.len(),
+        KeyCode::Backspace => {
+            fields[*focused].pop();
+        }
+        _ => fields[*focused].extend(typed_char(code, modifiers)),
+    }
+}
+
 fn handle_defaults(
     editor: &mut EditorState,
     config: &mut Config,
@@ -384,30 +396,21 @@ fn handle_defaults(
             }
         };
     }
-    let field_count = editor.defaults_inputs.len();
     match code {
         KeyCode::Esc => {
             let applied = editor.apply_edited_defaults(config);
             leave_settings_form(editor, applied, "Defaults applied · Ctrl+S to save");
         }
-        KeyCode::Tab | KeyCode::Down => {
-            editor.defaults_field = (editor.defaults_field + 1) % field_count;
-        }
-        KeyCode::BackTab | KeyCode::Up => {
-            editor.defaults_field = (editor.defaults_field + field_count - 1) % field_count;
-        }
-        KeyCode::Backspace => {
-            editor.defaults_inputs[editor.defaults_field].pop();
-        }
         KeyCode::Enter => match editor.apply_defaults(config) {
             Ok(()) => editor.flash("Defaults applied · Ctrl+S to save"),
             Err(err) => editor.flash(err),
         },
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                editor.defaults_inputs[editor.defaults_field].push(ch);
-            }
-        }
+        _ => edit_fields(
+            &mut editor.defaults_inputs,
+            &mut editor.defaults_field,
+            code,
+            modifiers,
+        ),
     }
     Action::None
 }
@@ -528,14 +531,7 @@ fn handle_category_form(
             editor.category_form = None;
             editor.view = EditorView::Categories;
         }
-        KeyCode::Tab | KeyCode::Down => form.next_field(),
-        KeyCode::BackTab | KeyCode::Up => form.prev_field(),
-        KeyCode::Backspace => form.pop_char(),
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                form.push_char(ch);
-            }
-        }
+        _ => edit_fields(&mut form.fields, &mut form.focused, code, modifiers),
     }
     Action::None
 }
@@ -614,14 +610,7 @@ fn handle_host_form(
             editor.host_form = None;
             editor.view = EditorView::Hosts;
         }
-        KeyCode::Tab | KeyCode::Down => form.next_field(),
-        KeyCode::BackTab | KeyCode::Up => form.prev_field(),
-        KeyCode::Backspace => form.pop_char(),
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                form.push_char(ch);
-            }
-        }
+        _ => edit_fields(&mut form.fields, &mut form.focused, code, modifiers),
     }
     Action::None
 }
