@@ -28,6 +28,8 @@ When `sync.repo` is set, every launch of `hoppr` does:
 
 `push` pulls first and merges per host, matched by category and host name. Different hosts never get in each other's way. If both sides changed the *same* host differently, or a category or host name occurs twice, hoppr stops with an error that names it and changes nothing. Resolve it by hand in the clone directory, for example with `git stash && git pull && git stash pop`.
 
+Saving in the TUI merges the same way: hosts that another hoppr pulled or saved since this window loaded the list are kept. If the same host was changed in both places, nothing is saved and the host is named. Discard the edit and restart hoppr to see the current version.
+
 git operations use **libgit2** (vendored, with bundled libssh2 + OpenSSL). Both HTTPS (`https://…`) and SSH (`git@host:…` / `ssh://…`) repo URLs are supported, and there is no runtime dependency on the system `git` / `ssh` binaries.
 
 ## First-time setup from the TUI

@@ -27,7 +27,7 @@ pub struct Config {
     pub categories: Vec<Category>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Defaults {
     /// Default connection command when a host does not provide its own
@@ -93,7 +93,7 @@ impl ConnectCommand {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncConfig {
     /// Remote git URL hosting the hoppr config (HTTPS or SSH).
@@ -212,6 +212,11 @@ impl Inventory {
     /// removal and one addition. Fails when both sides changed the same
     /// host differently.
     pub fn merge(base: &Self, ours: &Self, theirs: &Self) -> Result<Self> {
+        // Repeated names only stand in the way when there is something to
+        // combine.
+        if let Some(changed) = only_change(base, ours, theirs) {
+            return Ok(changed.clone());
+        }
         let categories = merge_by_name(
             &base.categories,
             &ours.categories,
@@ -241,8 +246,27 @@ impl Inventory {
     }
 }
 
+/// The side that differs from `base` when at most one does, or either one
+/// when both made the same change.
+fn only_change<'a, T: PartialEq>(base: &T, ours: &'a T, theirs: &'a T) -> Option<&'a T> {
+    if ours == base {
+        Some(theirs)
+    } else if theirs == base || ours == theirs {
+        Some(ours)
+    } else {
+        None
+    }
+}
+
+/// Three-way merge of a settings block that is only ever taken as a whole.
+pub fn merge_block<T: Clone + PartialEq>(name: &str, base: &T, ours: &T, theirs: &T) -> Result<T> {
+    only_change(base, ours, theirs)
+        .cloned()
+        .ok_or_else(|| anyhow!("the {name} settings were changed both here and in the file"))
+}
+
 fn both_changed(name: &str) -> anyhow::Error {
-    anyhow!("\"{name}\" was changed both locally and in the repo")
+    anyhow!("\"{name}\" was changed both here and by someone else")
 }
 
 /// Merge one list level of [`Inventory::merge`]. `resolve` handles an entry
