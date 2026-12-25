@@ -1,3 +1,33 @@
+## [2.0.0](https://github.com/Jaydee94/hoppr/compare/v1.2.4...v2.0.0) (2026-12-25)
+
+### ⚠ BREAKING CHANGES
+
+* **sync:** while sync is active, `categories` in config.yaml are no
+longer pushed by `hoppr sync push`. Edit hosts in the TUI or in the
+tracked file of the local clone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Pnd4vYGtdb3VVyVzVfnc1h
+
+### 🐛 Bug Fixes
+
+* correct connect, terminal, sync path and config handling ([69086a8](https://github.com/Jaydee94/hoppr/commit/69086a87981b520f14d3f1c40cf3c127d2249789))
+* **editor:** merge changes that reached the files while the TUI was open ([c61a2a3](https://github.com/Jaydee94/hoppr/commit/c61a2a3ce1cbe1d2244b45819249089897beaaa2))
+* **installer:** verify checksums and reinstall over a broken binary ([57aa40b](https://github.com/Jaydee94/hoppr/commit/57aa40b6d8f08b610abe930e85a69011a8f1b4ce))
+* keep the selection, stars and error output reliable in browse mode ([fc459c5](https://github.com/Jaydee94/hoppr/commit/fc459c5c3a83576dd464b66eb64cf408bac8300f))
+* stop the editor, templates and installer from acting on the wrong thing ([1efa72e](https://github.com/Jaydee94/hoppr/commit/1efa72e6b1c4b2e9aa2709cbd8f1b37baeb33b8a))
+* **sync:** keep absolute paths in the clone and close the token window ([74ae6cd](https://github.com/Jaydee94/hoppr/commit/74ae6cdfb104fa21a3dde65bee9fd1ce6d9ddc98))
+* **sync:** make the clone the source of truth for shared hosts ([46342b7](https://github.com/Jaydee94/hoppr/commit/46342b7a77b53aa011dcb99eb36a0770daa7fd2e))
+* **sync:** never publish or overwrite more than the inventory ([c971f21](https://github.com/Jaydee94/hoppr/commit/c971f218e9f8ae559100718ee2bef38c5983081a))
+
+### ♻️ Code Refactoring
+
+* **editor:** share text input handling between the forms ([765189c](https://github.com/Jaydee94/hoppr/commit/765189c35455cba72c9b6b98645c30ffbb494d88))
+
+### 🔧 CI/CD
+
+* check the minimum supported Rust version ([7ac8141](https://github.com/Jaydee94/hoppr/commit/7ac81412bb460f5e20cdf6f916ea2323dc7e26dc))
+
 ## [1.2.4](https://github.com/Jaydee94/hoppr/compare/v1.2.3...v1.2.4) (2026-11-12)
 
 ### 🐛 Bug Fixes
