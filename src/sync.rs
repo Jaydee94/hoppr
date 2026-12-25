@@ -36,7 +36,7 @@ impl SyncContext {
         let file_in_repo = sync
             .path
             .clone()
-            .filter(|p| !contains_parent_traversal(p))
+            .filter(|p| stays_in_clone(p))
             .map(|p| without_current_dir(&p))
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "config.yaml".into());
@@ -63,10 +63,13 @@ impl SyncContext {
     }
 }
 
-fn contains_parent_traversal(path: &str) -> bool {
+/// False for paths with `..` and for absolute ones, which would replace the
+/// clone directory when joined to it.
+fn stays_in_clone(path: &str) -> bool {
+    use std::path::Component;
     Path::new(path)
         .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 /// Drop `.` segments: git knows the file as `config.yaml` only, and would
@@ -317,21 +320,20 @@ pub fn ensure_repo(ctx: &SyncContext) -> Result<SyncStatus> {
     };
 
     if needs_clone {
-        if let Some(parent) = ctx.local_clone.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create sync parent dir: {}", parent.display())
-            })?;
-        }
+        fs::create_dir_all(&ctx.local_clone)
+            .with_context(|| format!("failed to create sync dir: {}", ctx.local_clone.display()))?;
         let mut fetch_opts = FetchOptions::new();
         fetch_opts.remote_callbacks(make_auth_callbacks());
 
         let mut builder = git2::build::RepoBuilder::new();
         builder.fetch_options(fetch_opts);
         builder.branch(&ctx.branch);
-        let repo = builder
-            .clone(&ctx.repo_url, &ctx.local_clone)
-            .with_context(|| format!("failed to clone {}", ctx.safe_url()))?;
-        protect_git_config(&repo)?;
+        while_private(&ctx.local_clone, || {
+            let repo = builder
+                .clone(&ctx.repo_url, &ctx.local_clone)
+                .with_context(|| format!("failed to clone {}", ctx.safe_url()))?;
+            protect_git_config(&repo)
+        })?;
         return Ok(SyncStatus::Pulled);
     }
 
@@ -417,8 +419,11 @@ fn open_clone(ctx: &SyncContext) -> Result<Repository> {
         ));
     }
     if origin != ctx.repo_url {
-        repo.remote_set_url("origin", &ctx.repo_url)
-            .context("failed to update the credentials of origin")?;
+        while_private(repo.path(), || {
+            repo.remote_set_url("origin", &ctx.repo_url)
+                .context("failed to update the credentials of origin")?;
+            protect_git_config(&repo)
+        })?;
     }
     protect_git_config(&repo)?;
     let head = repo
@@ -453,6 +458,29 @@ fn protect_git_config(repo: &Repository) -> Result<()> {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         })
         .with_context(|| format!("failed to restrict access to {}", path.display()))
+}
+
+/// Run `write` with `dir` closed to other users. libgit2 creates the config
+/// readable for everyone, so without this a token in it is exposed until
+/// [`protect_git_config`] runs, which for a clone is the whole download.
+#[cfg(unix)]
+fn while_private(dir: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |permissions| {
+        fs::set_permissions(dir, permissions)
+            .with_context(|| format!("failed to restrict access to {}", dir.display()))
+    };
+    let before = fs::metadata(dir)
+        .with_context(|| format!("failed to read {}", dir.display()))?
+        .permissions();
+    set_mode(fs::Permissions::from_mode(0o700))?;
+    write()?;
+    set_mode(before)
+}
+
+#[cfg(not(unix))]
+fn while_private(_dir: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    write()
 }
 
 #[cfg(not(unix))]
@@ -1237,6 +1265,38 @@ mod tests {
         push_inventory(&ann, &Inventory::default(), "push").expect("push");
         ensure_repo(&bob).expect("pull");
         assert_eq!(read(&bob), hosts(&["a", "b", "ann"]));
+    }
+
+    #[test]
+    fn an_absolute_path_cannot_leave_the_clone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let outside = dir.path().join("outside.yaml");
+        let ctx = SyncContext::from(&SyncConfig {
+            repo: Some("https://host.example/x.git".into()),
+            path: Some(outside.to_string_lossy().into_owned()),
+            ..SyncConfig::default()
+        })
+        .expect("context");
+        assert_eq!(ctx.file_in_repo, "config.yaml");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_closed_to_others_only_while_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mode = || {
+            let meta = fs::metadata(dir.path()).expect("stat");
+            meta.permissions().mode() & 0o777
+        };
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod");
+        while_private(dir.path(), || {
+            assert_eq!(mode(), 0o700);
+            Ok(())
+        })
+        .expect("runs");
+        assert_eq!(mode(), 0o755);
     }
 
     #[cfg(unix)]
