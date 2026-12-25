@@ -13,17 +13,23 @@ use std::{env, process::Command};
 use crate::config::{Config, Host};
 
 pub fn build_command(config: &Config, host: &Host) -> Command {
+    let argv = argv(config, host);
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    command
+}
+
+/// The program to run and its arguments; never empty.
+pub fn argv(config: &Config, host: &Host) -> Vec<String> {
     if let Some(cmd) = host.cmd.as_deref() {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(cmd);
-        return command;
+        return vec!["sh".into(), "-c".into(), cmd.into()];
     }
 
     let template = host.command.as_ref().unwrap_or(&config.defaults.command);
     let explicit_user = effective_user(config, host);
     let port = host.port.unwrap_or(config.defaults.port);
-
-    let mut command = Command::new(template.program());
+    let program = template.program();
+    let mut argv = vec![program.to_string()];
 
     if let Some(args) = template.args() {
         // Templates opt into a `{user}` placeholder explicitly — keep the
@@ -33,46 +39,39 @@ pub fn build_command(config: &Config, host: &Host) -> Command {
             .or_else(|| env::var("USER").ok())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| String::from("root"));
-        for raw in args {
-            command.arg(expand(raw, &user_for_template, host, port));
-        }
-    } else {
-        // Default arg recipes. Only `ssh` injects a `user@` prefix from
-        // the host/defaults — every other program either has its own
-        // user-resolution (mosh, autossh via ssh_config, kitty +kitten,
-        // …) or doesn't accept a user at all (telnet).
-        let program = template.program();
-        let ssh_user = if program == "ssh" {
-            explicit_user.as_deref()
-        } else {
-            None
-        };
-        match program {
-            "ssh" => {
-                command.arg("-p").arg(port.to_string());
-                command.arg(host_arg(ssh_user, &host.ip));
-            }
-            "autossh" => {
-                command.arg("-p").arg(port.to_string());
-                command.arg(&host.ip);
-            }
-            "mosh" => {
-                if port != 22 {
-                    command.arg("--ssh").arg(format!("ssh -p {port}"));
-                }
-                command.arg(&host.ip);
-            }
-            "telnet" => {
-                command.arg(&host.ip);
-                command.arg(port.to_string());
-            }
-            _ => {
-                command.arg(&host.ip);
-            }
-        }
+        argv.extend(
+            args.iter()
+                .map(|raw| expand(raw, &user_for_template, host, port)),
+        );
+        return argv;
     }
 
-    command
+    // Default arg recipes. Only `ssh` injects a `user@` prefix from
+    // the host/defaults — every other program either has its own
+    // user-resolution (mosh, autossh via ssh_config, kitty +kitten,
+    // …) or doesn't accept a user at all (telnet).
+    match program {
+        "ssh" => argv.extend([
+            "-p".into(),
+            port.to_string(),
+            host_arg(explicit_user.as_deref(), &host.ip),
+        ]),
+        "autossh" => argv.extend(["-p".into(), port.to_string(), host.ip.clone()]),
+        "mosh" => {
+            if port != 22 {
+                argv.extend(["--ssh".into(), format!("ssh -p {port}")]);
+            }
+            argv.push(host.ip.clone());
+        }
+        "telnet" => {
+            argv.push(host.ip.clone());
+            // `defaults.port` is the SSH port; without one of its own the
+            // host is reached on telnet's.
+            argv.extend(host.port.map(|port| port.to_string()));
+        }
+        _ => argv.push(host.ip.clone()),
+    }
+    argv
 }
 
 /// Resolve the connection user from host → defaults. Returns `None` when
@@ -100,30 +99,27 @@ fn expand(raw: &str, user: &str, host: &Host, port: u16) -> String {
         .replace("{name}", &host.name)
 }
 
+/// The command line [`build_command`] runs, ready to paste into a shell. A
+/// raw `cmd` is shown as written, without the `sh -c` around it.
 pub fn describe(config: &Config, host: &Host) -> String {
-    if let Some(cmd) = host.cmd.as_deref() {
-        return cmd.to_string();
-    }
-    let template = host.command.as_ref().unwrap_or(&config.defaults.command);
-    let program = template.program();
-    let port = host.port.unwrap_or(config.defaults.port);
+    host.cmd
+        .clone()
+        .unwrap_or_else(|| shell_join(&argv(config, host)))
+}
 
-    // Only `ssh` shows a user@ prefix — other programs read the user from
-    // their own configuration (or don't accept one).
-    let ssh_user = if program == "ssh" {
-        effective_user(config, host)
-    } else {
-        None
-    };
-    let target = host_arg(ssh_user.as_deref(), &host.ip);
-
-    match program {
-        "ssh" => format!("ssh {target}:{port}"),
-        "autossh" => format!("autossh {}:{port}", host.ip),
-        "mosh" => format!("mosh {}", host.ip),
-        "telnet" => format!("telnet {} {port}", host.ip),
-        other => format!("{other} {}", host.ip),
-    }
+/// Join argv into one command line that a shell splits back into `argv`.
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            let safe = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
+            if !arg.is_empty() && arg.chars().all(safe) {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -276,13 +272,13 @@ mod tests {
         let cfg = make_config(ConnectCommand::default());
         let mut h = host();
         h.user = None;
-        assert_eq!(describe(&cfg, &h), "ssh 10.0.0.1:2200");
+        assert_eq!(describe(&cfg, &h), "ssh -p 2200 10.0.0.1");
     }
 
     #[test]
     fn describe_mosh_drops_user_even_when_configured() {
         let cfg = make_config(ConnectCommand::Program("mosh".into()));
-        assert_eq!(describe(&cfg, &host()), "mosh 10.0.0.1");
+        assert_eq!(describe(&cfg, &host()), "mosh --ssh 'ssh -p 2200' 10.0.0.1");
     }
 
     #[test]
@@ -294,7 +290,7 @@ mod tests {
     #[test]
     fn describe_shows_user_when_configured() {
         let cfg = make_config(ConnectCommand::default());
-        assert_eq!(describe(&cfg, &host()), "ssh alice@10.0.0.1:2200");
+        assert_eq!(describe(&cfg, &host()), "ssh -p 2200 alice@10.0.0.1");
     }
 
     #[test]
@@ -315,5 +311,44 @@ mod tests {
         let cmd = build_command(&cfg, &h);
         let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, vec!["-p", "2200", "10.0.0.1"]);
+    }
+
+    #[test]
+    fn shell_join_leaves_plain_arguments_unquoted() {
+        let argv = ["ssh", "-p", "22", "user@10.0.0.1"].map(String::from);
+        assert_eq!(shell_join(&argv), "ssh -p 22 user@10.0.0.1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_join_survives_a_round_trip_through_the_shell() {
+        let argv = ["printf", "[%s]", "ssh -J b db", "it's", "$HOME;x", ""].map(String::from);
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(shell_join(&argv))
+            .output()
+            .expect("sh runs");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "[ssh -J b db][it's][$HOME;x][]"
+        );
+    }
+
+    #[test]
+    fn telnet_gets_a_port_only_when_the_host_sets_one() {
+        let cfg = make_config(ConnectCommand::Program("telnet".into()));
+        let mut h = host();
+        assert_eq!(argv(&cfg, &h), ["telnet", "10.0.0.1", "2200"]);
+        h.port = None;
+        assert_eq!(argv(&cfg, &h), ["telnet", "10.0.0.1"]);
+    }
+
+    #[test]
+    fn describe_shows_every_argument_of_a_template() {
+        let cfg = make_config(ConnectCommand::Template {
+            program: "ssh".into(),
+            args: ["-J", "bastion", "{host}"].map(String::from).to_vec(),
+        });
+        assert_eq!(describe(&cfg, &host()), "ssh -J bastion 10.0.0.1");
     }
 }

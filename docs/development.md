@@ -2,7 +2,7 @@
 
 ## Toolchain
 
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects the `stable` channel (plus `rustfmt` and `clippy`) for both local builds and CI — it tracks the latest stable release rather than pinning a version. The minimum supported Rust version is **1.88**, the highest `rust-version` declared by a dependency (`ratatui` 0.30 and `time` 0.3); it is recorded as `rust-version` in `Cargo.toml`.
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects the `stable` channel (plus `rustfmt` and `clippy`) for both local builds and CI — it tracks the latest stable release rather than pinning a version. The minimum supported Rust version is **1.88**, the highest `rust-version` declared by a dependency (`ratatui` 0.30 and `time` 0.3); it is recorded as `rust-version` in `Cargo.toml` and checked by the `msrv` job in CI. When a dependency update fails that job, either hold the update back or raise the version in `Cargo.toml`, the job, the README badge and here.
 
 ```bash
 rustup show                   # confirm the channel is installed

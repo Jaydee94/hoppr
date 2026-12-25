@@ -56,6 +56,8 @@ Open with `e`. Esc returns to the previous screen.
 
 If the config cannot be written, the reason is shown and the editor stays open with your edits.
 
+Changes that reached the file while hoppr was open, from another hoppr window or a hand edit, are merged on save. If the same host, the `defaults` or the `sync` settings were changed in both places, nothing is saved: discard your edit and restart hoppr to see the current version.
+
 If the editor has unsaved changes when you press `Esc` on the settings menu, hoppr shows an **unsaved changes prompt** instead of silently writing the config. Choose `[s]` to save and exit, `[d]` to discard your edits (back to what was last loaded or saved), or `[c]` (or `Esc`) to cancel and stay in the editor.
 
 | key                  | action                                                      |

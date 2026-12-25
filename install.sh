@@ -47,7 +47,27 @@ fetch_latest_tag() {
 
 get_installed_version() {
     if command -v "$BINARY_NAME" > /dev/null 2>&1; then
-        "$BINARY_NAME" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+        # A binary that does not run counts as not installed.
+        "$BINARY_NAME" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+    fi
+}
+
+verify_checksum() {
+    local dir="$1" asset="$2" expected actual
+    expected=$(awk -v name="$asset" '$2 == name { print $1 }' "${dir}/checksums.txt")
+    if command -v sha256sum > /dev/null 2>&1; then
+        actual=$(sha256sum "${dir}/${asset}")
+    elif command -v shasum > /dev/null 2>&1; then
+        actual=$(shasum -a 256 "${dir}/${asset}")
+    else
+        printf 'Need sha256sum or shasum to verify the download\n' >&2
+        exit 1
+    fi
+    actual="${actual%% *}"
+
+    if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+        printf 'Checksum mismatch for %s, not installing it\n' "$asset" >&2
+        exit 1
     fi
 }
 
@@ -85,12 +105,14 @@ main() {
     fi
 
     local asset_name="hoppr-${platform}.tar.gz"
-    local download_url="https://github.com/${REPO}/releases/download/${latest_tag}/${asset_name}"
+    local release_url="https://github.com/${REPO}/releases/download/${latest_tag}"
     tmp_dir=$(mktemp -d)
     trap 'rm -rf "$tmp_dir"' EXIT
 
     printf 'Downloading %s...\n' "$asset_name"
-    curl -fsSL "$download_url" -o "${tmp_dir}/${asset_name}"
+    curl -fsSL "${release_url}/${asset_name}" -o "${tmp_dir}/${asset_name}"
+    curl -fsSL "${release_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+    verify_checksum "$tmp_dir" "$asset_name"
 
     printf 'Extracting...\n'
     tar -xz --strip-components=1 -C "$tmp_dir" -f "${tmp_dir}/${asset_name}"

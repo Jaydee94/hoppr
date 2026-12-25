@@ -143,6 +143,7 @@ pub struct CategoryDisplay<'a> {
 pub struct Snapshot {
     pub config: Config,
     pub inventory_source: Option<PathBuf>,
+    loaded_categories: Vec<Category>,
 }
 
 pub struct App {
@@ -152,6 +153,10 @@ pub struct App {
     /// may only be written to the clone when this names it: a list with
     /// another origin would replace the team's.
     pub inventory_source: Option<PathBuf>,
+    /// The categories as they were last read from or written to their file.
+    /// A save compares against them to tell an edit made here from one that
+    /// reached the file meanwhile.
+    pub loaded_categories: Vec<Category>,
     /// Set while the settings editor is open.
     pub snapshot: Option<Snapshot>,
     pub config_path: PathBuf,
@@ -205,6 +210,7 @@ impl App {
         categories_state.select(if total > 0 { Some(0) } else { None });
 
         let mut app = Self {
+            loaded_categories: config.categories.clone(),
             config,
             inventory_source: None,
             snapshot: None,
@@ -598,6 +604,7 @@ impl App {
     /// to the pulled list if it already showed that file before.
     pub fn apply_inventory(&mut self, inventory: Inventory, source: PathBuf) {
         self.config.apply_inventory(inventory);
+        self.loaded_categories.clone_from(&self.config.categories);
         self.inventory_source = Some(source);
         if let Some(snapshot) = &mut self.snapshot
             && snapshot.inventory_source == self.inventory_source
@@ -605,6 +612,9 @@ impl App {
             snapshot
                 .config
                 .categories
+                .clone_from(&self.config.categories);
+            snapshot
+                .loaded_categories
                 .clone_from(&self.config.categories);
         }
         adopt_legacy_favorites(&mut self.favorites, &self.config);
@@ -620,6 +630,7 @@ impl App {
         self.snapshot = Some(Snapshot {
             config: self.config.clone(),
             inventory_source: self.inventory_source.clone(),
+            loaded_categories: self.loaded_categories.clone(),
         });
     }
 
@@ -628,6 +639,7 @@ impl App {
         if let Some(snapshot) = self.snapshot.take() {
             self.config = snapshot.config;
             self.inventory_source = snapshot.inventory_source;
+            self.loaded_categories = snapshot.loaded_categories;
         }
     }
 

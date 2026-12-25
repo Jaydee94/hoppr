@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::{
     app::App,
-    config::{Category, Config, Inventory},
+    config::{Category, Config, Inventory, merge_block},
     editor::{
         CategoryForm, EditorState, EditorView, HostForm, MENU_ITEMS, PendingDelete, Rename,
         SYNC_AUTO_PULL, SYNC_AUTO_PUSH, SYNC_BTN_SAVE, SYNC_BTN_SYNC, SYNC_BTN_TEST,
@@ -369,6 +369,18 @@ fn handle_hosts(
     Action::None
 }
 
+/// Moving between and typing into the text inputs of a form.
+fn edit_fields(fields: &mut [String], focused: &mut usize, code: KeyCode, modifiers: KeyModifiers) {
+    match code {
+        KeyCode::Tab | KeyCode::Down => *focused = (*focused + 1) % fields.len(),
+        KeyCode::BackTab | KeyCode::Up => *focused = (*focused + fields.len() - 1) % fields.len(),
+        KeyCode::Backspace => {
+            fields[*focused].pop();
+        }
+        _ => fields[*focused].extend(typed_char(code, modifiers)),
+    }
+}
+
 fn handle_defaults(
     editor: &mut EditorState,
     config: &mut Config,
@@ -384,30 +396,21 @@ fn handle_defaults(
             }
         };
     }
-    let field_count = editor.defaults_inputs.len();
     match code {
         KeyCode::Esc => {
             let applied = editor.apply_edited_defaults(config);
             leave_settings_form(editor, applied, "Defaults applied · Ctrl+S to save");
         }
-        KeyCode::Tab | KeyCode::Down => {
-            editor.defaults_field = (editor.defaults_field + 1) % field_count;
-        }
-        KeyCode::BackTab | KeyCode::Up => {
-            editor.defaults_field = (editor.defaults_field + field_count - 1) % field_count;
-        }
-        KeyCode::Backspace => {
-            editor.defaults_inputs[editor.defaults_field].pop();
-        }
         KeyCode::Enter => match editor.apply_defaults(config) {
             Ok(()) => editor.flash("Defaults applied · Ctrl+S to save"),
             Err(err) => editor.flash(err),
         },
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                editor.defaults_inputs[editor.defaults_field].push(ch);
-            }
-        }
+        _ => edit_fields(
+            &mut editor.defaults_inputs,
+            &mut editor.defaults_field,
+            code,
+            modifiers,
+        ),
     }
     Action::None
 }
@@ -528,14 +531,7 @@ fn handle_category_form(
             editor.category_form = None;
             editor.view = EditorView::Categories;
         }
-        KeyCode::Tab | KeyCode::Down => form.next_field(),
-        KeyCode::BackTab | KeyCode::Up => form.prev_field(),
-        KeyCode::Backspace => form.pop_char(),
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                form.push_char(ch);
-            }
-        }
+        _ => edit_fields(&mut form.fields, &mut form.focused, code, modifiers),
     }
     Action::None
 }
@@ -614,14 +610,7 @@ fn handle_host_form(
             editor.host_form = None;
             editor.view = EditorView::Hosts;
         }
-        KeyCode::Tab | KeyCode::Down => form.next_field(),
-        KeyCode::BackTab | KeyCode::Up => form.prev_field(),
-        KeyCode::Backspace => form.pop_char(),
-        _ => {
-            if let Some(ch) = typed_char(code, modifiers) {
-                form.push_char(ch);
-            }
-        }
+        _ => edit_fields(&mut form.fields, &mut form.focused, code, modifiers),
     }
     Action::None
 }
@@ -899,25 +888,71 @@ fn migrate_renamed_entries(app: &mut App) {
     });
 }
 
-/// Write what the editor changed. Categories that came from the sync clone
-/// go back there, and the ones in the config file are left as they are.
-fn write_config(app: &App) -> Result<()> {
+/// Write what the editor changed, on top of what reached the files since they
+/// were loaded: another hoppr may have pulled or saved meanwhile. Categories
+/// that came from the sync clone go back there, and the ones in the config
+/// file are left as they are.
+fn write_config(app: &mut App) -> Result<()> {
+    let base = app.snapshot.as_ref().map_or(&app.config, |s| &s.config);
+    let loaded = Inventory {
+        categories: app.loaded_categories.clone(),
+    };
+    let ours = app.config.to_inventory();
+    let on_disk = if app.config_path.exists() {
+        Some(Config::load_from_path(&app.config_path)?)
+    } else {
+        None
+    };
+
     let mut local = app.config.clone();
-    if let (Some(source), Some(sync_cfg)) = (&app.inventory_source, &app.config.sync) {
-        let ctx = SyncContext::from(sync_cfg)
-            .filter(|ctx| ctx.tracked_path() == *source && sync::local_repo_ready(ctx));
-        let inventory = app.config.to_inventory();
-        if ctx.is_none() && app.has_unsaved_categories() {
-            bail!("these hosts come from the previous sync settings; discard, then Pull now");
-        }
-        // Compared by content so that saving other settings does not turn a
-        // hand-formatted inventory into an unpushed change.
-        if ctx.is_some() && Inventory::load_from_path(source).ok().as_ref() != Some(&inventory) {
-            inventory.save_to_path(source)?;
-        }
-        local.categories = Config::load_or_default(&app.config_path)?.categories;
+    if let Some(disk) = &on_disk {
+        local.defaults = merge_block(
+            "defaults",
+            &base.defaults,
+            &app.config.defaults,
+            &disk.defaults,
+        )?;
+        local.sync = merge_block("sync", &base.sync, &app.config.sync, &disk.sync)?;
     }
-    local.save(&app.config_path)
+
+    let mut shown = ours.clone();
+    match (&app.inventory_source, &app.config.sync) {
+        (Some(source), Some(sync_cfg)) => {
+            let writable = SyncContext::from(sync_cfg)
+                .is_some_and(|ctx| ctx.tracked_path() == *source && sync::local_repo_ready(&ctx));
+            if !writable && app.has_unsaved_categories() {
+                bail!("these hosts come from the previous sync settings; discard, then Pull now");
+            }
+            if writable {
+                let shared = if source.exists() {
+                    Some(Inventory::load_from_path(source)?)
+                } else {
+                    None
+                };
+                if let Some(theirs) = &shared {
+                    shown = Inventory::merge(&loaded, &ours, theirs)?;
+                }
+                // Compared by content so that saving other settings does not
+                // turn a hand-formatted inventory into an unpushed change.
+                if shared.as_ref() != Some(&shown) {
+                    shown.save_to_path(source)?;
+                }
+            }
+            local.categories = on_disk.map(|disk| disk.categories).unwrap_or_default();
+        }
+        // Sync was just switched off: the shared list becomes the local one.
+        (Some(_), None) => {}
+        (None, _) => {
+            if let Some(disk) = &on_disk {
+                shown = Inventory::merge(&loaded, &ours, &disk.to_inventory())?;
+            }
+            local.apply_inventory(shown.clone());
+        }
+    }
+    local.save(&app.config_path)?;
+    app.loaded_categories.clone_from(&shown.categories);
+    app.config.apply_inventory(shown);
+    Ok(())
 }
 
 /// Returns `false`, with the reason on the flash line, when nothing could be
@@ -1273,6 +1308,65 @@ mod tests {
         assert_eq!(local.defaults.port, 2200);
         assert_eq!(local.categories[0].name, "mine");
         assert_eq!(local.categories[0].hosts[0].name, "gateway");
+    }
+
+    #[test]
+    fn saving_keeps_hosts_that_reached_the_clone_meanwhile() {
+        let dir = TempDir::new().expect("tempdir");
+        let (mut app, ctx) = synced_app(&dir);
+        let mut elsewhere = app.config.to_inventory();
+        elsewhere.categories[0].hosts.push(Host {
+            name: "teammate".into(),
+            ip: "10.0.0.7".into(),
+            ..Host::default()
+        });
+        elsewhere.save_to_path(ctx.tracked_path()).expect("write");
+
+        app.config.categories.push(Category {
+            name: "mine".into(),
+            ..Category::default()
+        });
+        assert!(save_config(&mut app, &mut |_| Ok(())).expect("save"));
+
+        let saved = Inventory::load_from_path(ctx.tracked_path()).expect("reload");
+        assert!(
+            saved.categories[0]
+                .hosts
+                .iter()
+                .any(|h| h.name == "teammate")
+        );
+        assert!(saved.categories.iter().any(|c| c.name == "mine"));
+        assert_eq!(app.config.to_inventory(), saved);
+    }
+
+    #[test]
+    fn saving_merges_hand_edits_of_the_config_file_and_refuses_conflicts() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut app = editing_app(&dir);
+        app.config.save(&app.config_path).expect("seed");
+        let mut by_hand = app.config.clone();
+        by_hand.defaults.port = 2222;
+        by_hand.categories[0].hosts[0].user = Some("ops".into());
+        by_hand.save(&app.config_path).expect("hand edit");
+
+        app.config.categories.push(Category {
+            name: "mine".into(),
+            ..Category::default()
+        });
+        assert!(save_config(&mut app, &mut |_| Ok(())).expect("save"));
+        let saved = Config::load_from_path(&app.config_path).expect("reload");
+        assert_eq!(saved.defaults.port, 2222);
+        assert_eq!(saved.categories[0].hosts[0].user.as_deref(), Some("ops"));
+        assert_eq!(saved.categories[1].name, "mine");
+
+        by_hand = saved;
+        by_hand.categories[0].hosts[0].ip = "10.0.0.8".into();
+        by_hand.save(&app.config_path).expect("hand edit");
+        app.config.categories[0].hosts[0].ip = "10.0.0.9".into();
+        assert!(!save_config(&mut app, &mut |_| Ok(())).expect("refused"));
+        assert!(flash_of(&app).contains("gateway"), "{}", flash_of(&app));
+        let kept = Config::load_from_path(&app.config_path).expect("reload");
+        assert_eq!(kept.categories[0].hosts[0].ip, "10.0.0.8");
     }
 
     #[test]
